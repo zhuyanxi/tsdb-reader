@@ -264,4 +264,9 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("wrote %s (%d cases)\n", out, len(cases))
+
+	if err := writeBlockFixture(filepath.Join(root, "tests", "data", "diff")); err != nil {
+		fmt.Fprintf(os.Stderr, "block fixture: %v\n", err)
+		os.Exit(1)
+	}
 }

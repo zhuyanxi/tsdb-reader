@@ -19,3 +19,11 @@ the upstream Prometheus chunk encoders. It covers the cases the block fixture
 cannot: integer histograms whose counts exceed 2^53, stale histogram markers and
 float histogram buckets. Regenerate it whenever the reference implementation is
 upgraded; the JSON is compared field by field in `tests/hist_exactness.rs`.
+
+## `diff/`
+
+`diff/block/<ulid>` is a block written by the Prometheus chunk, index and
+tombstone writers (`fixtures/gen`), and `diff/reference.json` is the full dump
+read back through the same implementation: labels, series references, every
+sample and the deletion intervals. `tests/differential.rs` compares our reader
+against that dump field by field.
