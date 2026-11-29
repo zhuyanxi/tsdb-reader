@@ -9,6 +9,7 @@ pub mod chunks;
 pub mod error;
 pub mod index;
 pub mod meta;
+pub mod sample_iter;
 mod storage;
 pub mod tombstones;
 pub mod validation;
@@ -25,5 +26,6 @@ pub use index::{ChunkMeta, IndexReader, IndexStats, SeriesIter, SeriesRef};
 #[cfg(feature = "meta")]
 pub use meta::discover_blocks;
 pub use meta::{BlockInfo, BlockMeta, BlockStats};
+pub use sample_iter::{Sample, SampleIterOptions, SampleIterator, SampleValue, TimeRange};
 pub use tombstones::Tombstones;
 pub use validation::{Finding, Severity, ValidationReport};
