@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 
 use super::bstream::BitReader;
+use super::decode_limits::DecodeLimits;
 use super::SampleSink;
 
 const CHUNK_HEADER_SIZE: usize = 2;
@@ -40,11 +41,12 @@ pub(crate) fn xor_read(
 }
 
 /// Decodes all samples of an XOR chunk into `sink`.
-pub fn decode<S: SampleSink>(data: &[u8], sink: &mut S) -> Result<u64> {
+pub fn decode<S: SampleSink>(data: &[u8], limits: &DecodeLimits, sink: &mut S) -> Result<u64> {
     if data.len() < CHUNK_HEADER_SIZE {
         return Err(Error::decode("XOR chunk shorter than header"));
     }
     let total = u16::from_be_bytes([data[0], data[1]]) as u64;
+    limits.check_samples(total)?;
     if total == 0 {
         return Ok(0);
     }

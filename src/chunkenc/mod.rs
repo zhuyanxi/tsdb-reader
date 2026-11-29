@@ -1,12 +1,15 @@
 //! Chunk encoding dispatch and shared sample types.
 
 pub mod bstream;
+pub mod decode_limits;
 pub mod histogram;
 pub mod varbit;
 pub mod xor;
 pub mod xor2;
 
 use crate::error::{Error, Result};
+
+pub use decode_limits::DecodeLimits;
 
 /// `math.Float64frombits(value.StaleNaN)` used by Prometheus.
 pub const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
@@ -261,31 +264,49 @@ pub fn encoding_histogram_kind(enc: u8) -> Option<HistogramKind> {
 }
 
 /// Decodes a chunk body (encoding byte already stripped).
+///
+/// Uses [`DecodeLimits::default()`]; call [`decode_with_limits`] to widen or
+/// tighten the caps, e.g. for hostile input or for a block known to contain
+/// very wide histograms.
 pub fn decode<S: SampleSink>(encoding: u8, data: &[u8], sink: &mut S) -> Result<DecodeOutcome> {
+    decode_with_limits(encoding, data, &DecodeLimits::default(), sink)
+}
+
+/// Decodes a chunk body with explicit limits.
+///
+/// Every count that comes from the payload (samples, spans, buckets, custom
+/// bounds) is checked before it is used to allocate, so a corrupt chunk fails
+/// fast instead of reserving memory for a size it claims to have.
+pub fn decode_with_limits<S: SampleSink>(
+    encoding: u8,
+    data: &[u8],
+    limits: &DecodeLimits,
+    sink: &mut S,
+) -> Result<DecodeOutcome> {
     match encoding {
         ENC_NONE => Ok(DecodeOutcome::default()),
         ENC_XOR => Ok(DecodeOutcome {
-            floats: xor::decode(data, sink)?,
+            floats: xor::decode(data, limits, sink)?,
             ..Default::default()
         }),
         ENC_XOR2 => Ok(DecodeOutcome {
-            floats: xor2::decode(data, sink)?,
+            floats: xor2::decode(data, limits, sink)?,
             ..Default::default()
         }),
         ENC_HISTOGRAM => Ok(DecodeOutcome {
-            int_histograms: histogram::decode_int(data, false, sink)?,
+            int_histograms: histogram::decode_int(data, false, limits, sink)?,
             ..Default::default()
         }),
         ENC_HISTOGRAM_ST => Ok(DecodeOutcome {
-            int_histograms: histogram::decode_int(data, true, sink)?,
+            int_histograms: histogram::decode_int(data, true, limits, sink)?,
             ..Default::default()
         }),
         ENC_FLOAT_HISTOGRAM => Ok(DecodeOutcome {
-            float_histograms: histogram::decode_float(data, false, sink)?,
+            float_histograms: histogram::decode_float(data, false, limits, sink)?,
             ..Default::default()
         }),
         ENC_FLOAT_HISTOGRAM_ST => Ok(DecodeOutcome {
-            float_histograms: histogram::decode_float(data, true, sink)?,
+            float_histograms: histogram::decode_float(data, true, limits, sink)?,
             ..Default::default()
         }),
         other => Err(Error::Unsupported(format!(

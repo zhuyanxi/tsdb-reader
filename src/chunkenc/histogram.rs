@@ -11,6 +11,7 @@
 use crate::error::{Error, Result};
 
 use super::bstream::BitReader;
+use super::decode_limits::DecodeLimits;
 use super::varbit::{read_varbit_int, read_varbit_uint};
 use super::xor::xor_read;
 use super::{
@@ -23,8 +24,6 @@ const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
 /// Highest schema Prometheus reserves for future (higher resolution) sources.
 const SCHEMA_MAX_RESERVED: i32 = 52;
 const SCHEMA_MIN: i32 = -4;
-/// Guard against a corrupt span table making the decoder allocate unbounded.
-const MAX_BUCKETS: usize = 16_000_000;
 
 struct Layout {
     schema: i32,
@@ -47,11 +46,9 @@ fn read_zero_threshold(br: &mut BitReader<'_>) -> Result<f64> {
     }
 }
 
-fn read_spans(br: &mut BitReader<'_>) -> Result<Vec<Span>> {
+fn read_spans(br: &mut BitReader<'_>, limits: &DecodeLimits) -> Result<Vec<Span>> {
     let num = read_varbit_uint(br)?;
-    if num > 1_000_000 {
-        return Err(Error::decode(format!("unreasonable span count {num}")));
-    }
+    limits.check_spans(num)?;
     let mut spans = Vec::with_capacity(num as usize);
     for _ in 0..num {
         let length = read_varbit_uint(br)?;
@@ -64,13 +61,9 @@ fn read_spans(br: &mut BitReader<'_>) -> Result<Vec<Span>> {
     Ok(spans)
 }
 
-fn read_custom_values(br: &mut BitReader<'_>) -> Result<Vec<f64>> {
+fn read_custom_values(br: &mut BitReader<'_>, limits: &DecodeLimits) -> Result<Vec<f64>> {
     let num = read_varbit_uint(br)?;
-    if num > 1_000_000 {
-        return Err(Error::decode(format!(
-            "unreasonable custom value count {num}"
-        )));
-    }
+    limits.check_custom_values(num)?;
     let mut out = Vec::with_capacity(num as usize);
     for _ in 0..num {
         let v = read_varbit_uint(br)?;
@@ -83,16 +76,16 @@ fn read_custom_values(br: &mut BitReader<'_>) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-fn read_layout(br: &mut BitReader<'_>) -> Result<Layout> {
+fn read_layout(br: &mut BitReader<'_>, limits: &DecodeLimits) -> Result<Layout> {
     let zero_threshold = read_zero_threshold(br)?;
     let schema = read_varbit_int(br)? as i32;
     if !is_known_schema(schema) {
         return Err(Error::decode(format!("unknown histogram schema {schema}")));
     }
-    let pos_spans = read_spans(br)?;
-    let neg_spans = read_spans(br)?;
+    let pos_spans = read_spans(br, limits)?;
+    let neg_spans = read_spans(br, limits)?;
     let custom_values = if schema == CUSTOM_BUCKETS_SCHEMA {
-        read_custom_values(br)?
+        read_custom_values(br, limits)?
     } else {
         Vec::new()
     };
@@ -217,19 +210,23 @@ struct IntState {
 }
 
 /// Decodes an integer histogram chunk (optionally with ST).
-pub fn decode_int<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -> Result<u64> {
+pub fn decode_int<S: SampleSink>(
+    data: &[u8],
+    st_encoding: bool,
+    limits: &DecodeLimits,
+    sink: &mut S,
+) -> Result<u64> {
     let hdr = header(data, st_encoding)?;
     if hdr.total == 0 {
         return Ok(0);
     }
+    limits.check_samples(hdr.total)?;
     let mut br = BitReader::new(&data[CHUNK_HEADER_SIZE..]);
 
-    let layout = read_layout(&mut br)?;
+    let layout = read_layout(&mut br, limits)?;
     let np = count_buckets(&layout.pos_spans);
     let nn = count_buckets(&layout.neg_spans);
-    if np.saturating_add(nn) > MAX_BUCKETS {
-        return Err(Error::decode("histogram has too many buckets"));
-    }
+    limits.check_buckets(np.saturating_add(nn))?;
 
     let mut st = IntState {
         t: read_varbit_int(&mut br)?,
@@ -449,19 +446,23 @@ struct FloatState {
 }
 
 /// Decodes a float histogram chunk (optionally with ST).
-pub fn decode_float<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -> Result<u64> {
+pub fn decode_float<S: SampleSink>(
+    data: &[u8],
+    st_encoding: bool,
+    limits: &DecodeLimits,
+    sink: &mut S,
+) -> Result<u64> {
     let hdr = header(data, st_encoding)?;
     if hdr.total == 0 {
         return Ok(0);
     }
+    limits.check_samples(hdr.total)?;
     let mut br = BitReader::new(&data[CHUNK_HEADER_SIZE..]);
 
-    let layout = read_layout(&mut br)?;
+    let layout = read_layout(&mut br, limits)?;
     let np = count_buckets(&layout.pos_spans);
     let nn = count_buckets(&layout.neg_spans);
-    if np.saturating_add(nn) > MAX_BUCKETS {
-        return Err(Error::decode("histogram has too many buckets"));
-    }
+    limits.check_buckets(np.saturating_add(nn))?;
 
     let mut st = FloatState {
         t: read_varbit_int(&mut br)?,
