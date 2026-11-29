@@ -4,241 +4,38 @@
 //! the postings engine, so we deliberately avoid building any label index in
 //! memory. Series are visited sequentially in lexicographic label order, which
 //! is also the physical order of their chunks in the segment files.
+//!
+//! Module layout:
+//!
+//! | Module | Responsibility |
+//! |--------|----------------|
+//! | [`toc`] | table of contents: section offsets, bounds and ordering |
+//! | [`symbols`] | symbol table (v1 inline refs, v2/v3 offset groups) |
+//! | [`series`] | series records, chunk metadata, sequential iterator |
+//! | `validation` | section boundary and layout checks |
 
-use std::cell::RefCell;
+mod series;
+mod symbols;
+mod toc;
+
+pub mod validation;
+
+pub use series::{ChunkMeta, IndexStats, SeriesIter, SeriesRef};
+pub(crate) use symbols::Symbols;
+pub use toc::Toc;
+
 use std::path::Path;
-use std::sync::Arc;
 
-use crate::checksum;
 use crate::error::{Error, Result};
 use crate::storage::{self, Segment};
 use crate::varint;
 
+use toc::{be32, TOC_LEN};
+
 const MAGIC_INDEX: u32 = 0xBAAA_D700;
 const HEADER_LEN: usize = 5;
-const TOC_LEN: usize = 6 * 8 + 4;
-const SERIES_ALIGN: usize = 16;
-const SYMBOL_FACTOR: usize = 32;
-const SYMBOL_CACHE_BITS: usize = 14;
-
-/// The index table of contents: absolute file offsets of every section.
-///
-/// All values are byte offsets from the start of the index file. Sections this
-/// crate does not parse (`label_indices`, `postings`) are kept so callers can
-/// see the layout and compute section boundaries.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Toc {
-    /// Symbol table offset.
-    pub symbols: u64,
-    /// Series section offset, 16-byte aligned on v2/v3.
-    pub series: u64,
-    /// Label index section offset.
-    pub label_indices: u64,
-    /// Label index table offset.
-    pub label_indices_table: u64,
-    /// Postings section offset.
-    pub postings: u64,
-    /// Postings table offset.
-    pub postings_table: u64,
-}
-
-/// Where one chunk lives and which time range it covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkMeta {
-    /// Packed chunk reference: high 32 bits segment index, low 32 bits offset.
-    pub reference: u64,
-    /// First timestamp in the chunk, in milliseconds since the Unix epoch.
-    pub min_time: i64,
-    /// Last timestamp in the chunk, in milliseconds since the Unix epoch.
-    pub max_time: i64,
-}
-
-impl ChunkMeta {
-    /// Segment index encoded in [`Self::reference`].
-    pub fn segment(&self) -> u32 {
-        (self.reference >> 32) as u32
-    }
-
-    /// Byte offset of the record inside [`Self::segment`].
-    pub fn offset(&self) -> u32 {
-        self.reference as u32
-    }
-}
-
-/// One series: its label set and the chunks that hold its samples.
-///
-/// Despite the name this is an owned record, not a reference into the file:
-/// label strings are resolved through the symbol table once, then shared as
-/// `Arc<str>` so a caller can keep them after the iterator moves on.
-#[derive(Debug, Clone)]
-pub struct SeriesRef {
-    /// Reference as stored in the index (v2/v3: byte offset / 16). This is the
-    /// same value tombstones use to identify a series.
-    pub id: u64,
-    /// Byte offset of the series record in the index file.
-    pub offset: u64,
-    /// Labels in lexicographic order, exactly as stored in the index.
-    pub labels: Vec<(Arc<str>, Arc<str>)>,
-    /// Chunks in ascending time order.
-    pub chunks: Vec<ChunkMeta>,
-}
-
-impl SeriesRef {
-    /// Looks up a label value by name.
-    pub fn label(&self, name: &str) -> Option<&str> {
-        self.labels
-            .iter()
-            .find(|(n, _)| n.as_ref() == name)
-            .map(|(_, v)| v.as_ref())
-    }
-}
-
-/// Series and chunk counts, plus the byte range they were read from.
-///
-/// [`Self::end_series_offset`] is what a resumed run stores in its checkpoint
-/// so it can continue from the same byte.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IndexStats {
-    /// Number of series records.
-    pub series: u64,
-    /// Number of chunks referenced by those series.
-    pub chunks: u64,
-    /// Byte offset where the series section starts.
-    pub min_series_offset: u64,
-    /// Byte offset just past the last series record that was read.
-    pub end_series_offset: u64,
-}
-
-/// Direct-mapped cache slot: symbol reference plus its resolved string.
-type SymbolCache = Vec<Option<(u32, Arc<str>)>>;
-
-struct Symbols {
-    /// Absolute file offset of the first symbol entry.
-    base: usize,
-    /// Absolute file offset of the end of the symbol section (CRC excluded).
-    end: usize,
-    count: usize,
-    /// Absolute offsets of every 32nd symbol (same scheme as Prometheus).
-    offsets: Vec<usize>,
-    version: u8,
-    cache: RefCell<SymbolCache>,
-}
-
-impl Symbols {
-    fn empty() -> Self {
-        Self {
-            base: 0,
-            end: 0,
-            count: 0,
-            offsets: Vec::new(),
-            version: 1,
-            cache: RefCell::new(vec![None; 1 << SYMBOL_CACHE_BITS]),
-        }
-    }
-
-    fn new(mmap: &[u8], off: usize, version: u8, verify: bool) -> Result<Self> {
-        if off == 0 || off + 8 > mmap.len() {
-            return Err(Error::format("invalid symbol table offset"));
-        }
-        let len = be32(mmap, off)? as usize;
-        let count = be32(mmap, off + 4)? as usize;
-        let payload_start = off + 4;
-        let payload_end = payload_start
-            .checked_add(len)
-            .ok_or_else(|| Error::format("symbol table length overflow"))?;
-        if payload_end + 4 > mmap.len() {
-            return Err(Error::format("symbol table exceeds file size"));
-        }
-        if verify {
-            let want = be32(mmap, payload_end)?;
-            checksum::verify(
-                true,
-                want,
-                &mmap[payload_start..payload_end],
-                "index symbols",
-            )?;
-        }
-
-        let mut offsets = Vec::with_capacity(1 + count / SYMBOL_FACTOR);
-        let mut pos = off + 8; // skip len + count
-        let mut seen = 0usize;
-        while pos < payload_end {
-            if seen % SYMBOL_FACTOR == 0 {
-                offsets.push(pos);
-            }
-            let slen = varint::uvarint(mmap, &mut pos)? as usize;
-            pos = pos
-                .checked_add(slen)
-                .ok_or_else(|| Error::format("symbol length overflow"))?;
-            if pos > payload_end {
-                return Err(Error::format("symbol exceeds symbol table"));
-            }
-            seen += 1;
-        }
-        if seen != count {
-            return Err(Error::format(format!(
-                "symbol count mismatch: header {count}, scanned {seen}"
-            )));
-        }
-
-        Ok(Self {
-            base: off + 8,
-            end: payload_end,
-            count,
-            offsets,
-            version,
-            cache: RefCell::new(vec![None; 1 << SYMBOL_CACHE_BITS]),
-        })
-    }
-
-    #[inline]
-    fn lookup(&self, mmap: &[u8], r: u32) -> Result<Arc<str>> {
-        let slot = ((r as usize).wrapping_mul(0x9E37_79B1) >> (32 - SYMBOL_CACHE_BITS))
-            & ((1 << SYMBOL_CACHE_BITS) - 1);
-        if let Some((cached_ref, s)) = &self.cache.borrow()[slot] {
-            if *cached_ref == r {
-                return Ok(s.clone());
-            }
-        }
-
-        let mut pos = if self.version == 1 {
-            r as usize
-        } else {
-            let idx = r as usize;
-            if idx >= self.count {
-                return Err(Error::format(format!(
-                    "symbol reference {idx} out of range (count {})",
-                    self.count
-                )));
-            }
-            let mut p = *self
-                .offsets
-                .get(idx / SYMBOL_FACTOR)
-                .ok_or_else(|| Error::format("symbol offset group missing"))?;
-            for _ in 0..(idx % SYMBOL_FACTOR) {
-                let slen = varint::uvarint(mmap, &mut p)? as usize;
-                p += slen;
-            }
-            p
-        };
-
-        if pos < self.base || pos >= self.end {
-            return Err(Error::format(format!("symbol offset {pos} out of range")));
-        }
-        let len = varint::uvarint(mmap, &mut pos)? as usize;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| Error::format("symbol length overflow"))?;
-        if end > self.end {
-            return Err(Error::format("symbol exceeds symbol table"));
-        }
-        let s: Arc<str> = std::str::from_utf8(&mmap[pos..end])
-            .map_err(|e| Error::format(format!("invalid utf-8 symbol: {e}")))?
-            .into();
-        self.cache.borrow_mut()[slot] = Some((r, s.clone()));
-        Ok(s)
-    }
-}
+/// Series records are padded to 16 bytes so a 32-bit reference can address them.
+pub(crate) const SERIES_ALIGN: usize = 16;
 
 /// Sequential reader for the index of one block.
 ///
@@ -247,11 +44,12 @@ impl Symbols {
 /// `Send` but not `Sync` because the symbol cache is a `RefCell`; see the crate
 /// level threading notes.
 pub struct IndexReader {
-    mmap: Segment,
-    version: u8,
+    pub(crate) mmap: Segment,
+    pub(crate) version: u8,
     toc: Toc,
-    symbols: Symbols,
-    series_end: usize,
+    pub(crate) symbols: Symbols,
+    /// End of the series section: the first byte that is not a series record.
+    pub(crate) series_end: usize,
     verify_crc: bool,
 }
 
@@ -301,19 +99,7 @@ impl IndexReader {
             )));
         }
 
-        let toc_off = len - TOC_LEN;
-        let want = be32(&mmap, toc_off + 48)?;
-        if verify_crc {
-            checksum::verify(true, want, &mmap[toc_off..toc_off + 48], "index toc")?;
-        }
-        let toc = Toc {
-            symbols: be64(&mmap, toc_off)?,
-            series: be64(&mmap, toc_off + 8)?,
-            label_indices: be64(&mmap, toc_off + 16)?,
-            label_indices_table: be64(&mmap, toc_off + 24)?,
-            postings: be64(&mmap, toc_off + 32)?,
-            postings_table: be64(&mmap, toc_off + 40)?,
-        };
+        let toc = Toc::read(&mmap, verify_crc)?;
         let series_start = toc.series as usize;
         if toc.series != 0 && (series_start >= len || series_start < HEADER_LEN) {
             return Err(Error::format("series section offset out of range"));
@@ -374,8 +160,18 @@ impl IndexReader {
         &self.mmap
     }
 
+    /// Number of symbols declared by the symbol table.
+    pub fn symbol_count(&self) -> usize {
+        self.symbols.count()
+    }
+
+    /// True when series records carry a CRC that is being verified.
+    pub fn verify_crc(&self) -> bool {
+        self.verify_crc
+    }
+
     #[inline]
-    fn align(&self) -> usize {
+    pub(crate) fn align(&self) -> usize {
         if self.version == 1 {
             1
         } else {
@@ -454,19 +250,20 @@ impl IndexReader {
         Ok(stats)
     }
 
-    fn parse_series(&self, pos: usize) -> Result<(SeriesRef, usize)> {
+    /// Parses one series record at `pos`, returning it and the next offset.
+    pub(crate) fn parse_series(&self, pos: usize) -> Result<(SeriesRef, usize)> {
         let start = pos;
         let (payload_len, payload_start) = varint::peek_uvarint(&self.mmap, start)?;
         let payload_len = payload_len as usize;
         let payload_end = payload_start
             .checked_add(payload_len)
             .ok_or_else(|| Error::format("series length overflow"))?;
-        if payload_end + 4 > self.mmap.len() {
-            return Err(Error::format("series record exceeds index file"));
+        if payload_end + 4 > self.series_end {
+            return Err(Error::format("series record exceeds series section"));
         }
         if self.verify_crc {
             let want = be32(&self.mmap, payload_end)?;
-            checksum::verify(
+            crate::checksum::verify(
                 true,
                 want,
                 &self.mmap[payload_start..payload_end],
@@ -544,78 +341,13 @@ impl IndexReader {
     }
 }
 
-/// Iterator over the series section, in on-disk (label-sorted) order.
-///
-/// Yields `Result<SeriesRef>`: a malformed record stops the iteration after
-/// reporting the error, so callers can checkpoint at the last good offset.
-pub struct SeriesIter<'a> {
-    index: &'a IndexReader,
-    pos: usize,
-    done: bool,
-}
-
-impl SeriesIter<'_> {
-    /// Current byte offset in the index; the start of the next series.
-    pub fn position(&self) -> u64 {
-        self.pos as u64
-    }
-
-    /// True once the iterator has passed the end of the section.
-    pub fn is_done(&self) -> bool {
-        self.done || self.pos >= self.index.series_end
-    }
-}
-
-impl Iterator for SeriesIter<'_> {
-    type Item = Result<SeriesRef>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        if self.pos >= self.index.series_end {
-            self.done = true;
-            return None;
-        }
-        // Series sections are zero padded before the next section starts.
-        if self.index.mmap.get(self.pos).copied().unwrap_or(0) == 0 {
-            self.done = true;
-            return None;
-        }
-        match self.index.parse_series(self.pos) {
-            Ok((series, next)) => {
-                self.pos = next;
-                Some(Ok(series))
-            }
-            Err(e) => {
-                self.done = true;
-                Some(Err(e))
-            }
-        }
-    }
-}
-
 #[inline]
-fn align_up(v: usize, align: usize) -> usize {
+pub(crate) fn align_up(v: usize, align: usize) -> usize {
     if align <= 1 {
         v
     } else {
         (v + align - 1) & !(align - 1)
     }
-}
-
-#[inline]
-fn be32(buf: &[u8], off: usize) -> Result<u32> {
-    let b = buf.get(off..off + 4).ok_or(Error::Eof(off))?;
-    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-#[inline]
-fn be64(buf: &[u8], off: usize) -> Result<u64> {
-    let b = buf.get(off..off + 8).ok_or(Error::Eof(off))?;
-    Ok(u64::from_be_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
 }
 
 #[cfg(test)]
@@ -634,5 +366,11 @@ mod tests {
     #[test]
     fn series_id_uses_offset_div_16() {
         assert_eq!((160usize / SERIES_ALIGN) as u64, 10);
+    }
+
+    #[test]
+    fn be_helpers_reject_short_buffers() {
+        assert!(be32(&[0, 0], 0).is_err());
+        assert!(toc::be64(&[0, 0, 0, 0], 0).is_err());
     }
 }

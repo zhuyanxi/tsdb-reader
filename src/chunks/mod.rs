@@ -7,36 +7,23 @@
 //! `len` counts the chunk body only: it excludes the encoding byte and the
 //! trailing CRC. The CRC covers the encoding byte followed by the body, i.e.
 //! `crc32c(encoding || data)`.
+//!
+//! A chunk reference is `(segment << 32) | offset`. The segment half is a
+//! **0-based position** in the segment file list, not the numeric file name:
+//! Prometheus names the first file `000001` but writes `0` into every
+//! reference. Files must therefore be contiguous, which
+//! [`ChunkReader::open`] enforces.
+
+mod segment;
+
+pub use segment::{ChunkSlice, SEGMENT_HEADER_SIZE};
 
 use std::path::Path;
 
-use crate::checksum;
 use crate::error::{Error, Result};
 use crate::storage::{self, Segment};
-use crate::varint;
 
-const MAGIC_CHUNKS: u32 = 0x85BD_40DD;
-/// Size of a chunk segment header: magic(4) + version(1) + padding(3).
-pub const SEGMENT_HEADER_SIZE: usize = 8;
-
-/// A zero-copy view of one chunk record inside a segment.
-///
-/// `data` borrows straight out of the mapped segment, so the slice is only
-/// valid while the owning [`ChunkReader`] is alive.
-#[derive(Debug)]
-pub struct ChunkSlice<'a> {
-    /// Chunk encoding, i.e. one of the `ENC_*` constants in [`crate::chunkenc`].
-    pub encoding: u8,
-    /// Compressed chunk body, with the encoding byte already stripped.
-    pub data: &'a [u8],
-    /// Segment the record lives in (the high 32 bits of a chunk reference).
-    pub segment: u32,
-    /// Byte offset of the record inside that segment.
-    pub offset: u32,
-    /// Length of the chunk body as stored on disk. Excludes the encoding byte
-    /// and the trailing CRC.
-    pub encoded_len: u32,
-}
+use segment::{check_header, record_bounds};
 
 /// A block's `chunks/` directory, one segment per numeric file.
 ///
@@ -61,9 +48,11 @@ impl std::fmt::Debug for ChunkReader {
 impl ChunkReader {
     /// Opens a block's `chunks/` directory.
     ///
-    /// Segment files are ordered by their numeric name. `verify_crc` is only
-    /// honoured when the crate is built with the `crc` feature; `advise` asks
-    /// the kernel to read sequentially on unix targets.
+    /// Segment files are ordered by their numeric name and must form a
+    /// contiguous run starting at `000000` or `000001`; a gap would silently
+    /// shift every reference, so it is rejected. `verify_crc` is only honoured
+    /// when the crate is built with the `crc` feature; `advise` asks the kernel
+    /// to read sequentially on unix targets.
     pub fn open(dir: &Path, verify_crc: bool, advise: bool) -> Result<Self> {
         let mut files: Vec<(u64, std::path::PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -132,24 +121,7 @@ impl ChunkReader {
         segment: Segment,
         advise: bool,
     ) -> Result<()> {
-        if segment.len() < SEGMENT_HEADER_SIZE {
-            return Err(Error::format(format!(
-                "chunk segment {seq} too small: {} bytes",
-                segment.len()
-            )));
-        }
-        let magic = u32::from_be_bytes([segment[0], segment[1], segment[2], segment[3]]);
-        if magic != MAGIC_CHUNKS {
-            return Err(Error::format(format!(
-                "invalid chunk segment magic 0x{magic:08x} in segment {seq}"
-            )));
-        }
-        if segment[4] != 1 {
-            return Err(Error::Unsupported(format!(
-                "chunk segment format version {}",
-                segment[4]
-            )));
-        }
+        check_header(&segment, seq)?;
         if advise {
             storage::advise_sequential(&segment);
         }
@@ -168,6 +140,11 @@ impl ChunkReader {
         self.segments.len()
     }
 
+    /// Byte length of one segment.
+    pub fn segment_len(&self, index: usize) -> Option<usize> {
+        self.segments.get(index).map(|s| s.len())
+    }
+
     /// Returns a zero-copy view of the chunk referenced by `reference`.
     pub fn chunk(&self, reference: u64) -> Result<ChunkSlice<'_>> {
         let segment = (reference >> 32) as u32;
@@ -178,46 +155,22 @@ impl ChunkReader {
                 self.segments.len()
             ))
         })?;
-        let start = offset as usize;
-        if start + 5 > seg.len() {
-            return Err(Error::format(format!(
-                "chunk reference {reference:#x}: offset {start} out of range"
-            )));
-        }
-        let mut p = start;
-        let len = varint::uvarint(seg, &mut p)? as usize;
-        if len == 0 {
-            return Err(Error::format("chunk length is zero"));
-        }
-        let enc_start = p;
-        // `len` counts the chunk body only (excluding the encoding byte).
-        let data_end = enc_start
-            .checked_add(1 + len)
-            .ok_or_else(|| Error::format("chunk length overflow"))?;
-        let crc_end = data_end
-            .checked_add(4)
-            .ok_or_else(|| Error::format("chunk length overflow"))?;
-        if crc_end > seg.len() {
-            return Err(Error::format(format!(
-                "chunk reference {reference:#x}: truncated chunk"
-            )));
-        }
-        let encoding = seg[enc_start];
+        let bounds = record_bounds(seg, offset)?;
         if self.verify_crc {
             let want = u32::from_be_bytes([
-                seg[data_end],
-                seg[data_end + 1],
-                seg[data_end + 2],
-                seg[data_end + 3],
+                seg[bounds.data_end],
+                seg[bounds.data_end + 1],
+                seg[bounds.data_end + 2],
+                seg[bounds.data_end + 3],
             ]);
-            checksum::verify(true, want, &seg[enc_start..data_end], "chunk")?;
+            crate::checksum::verify(true, want, &seg[bounds.encoding..bounds.data_end], "chunk")?;
         }
         Ok(ChunkSlice {
-            encoding,
-            data: &seg[enc_start + 1..data_end],
+            encoding: seg[bounds.encoding],
+            data: &seg[bounds.data_start..bounds.data_end],
             segment,
             offset,
-            encoded_len: len as u32,
+            encoded_len: bounds.body_len,
         })
     }
 }
@@ -250,7 +203,7 @@ mod tests {
         body.extend_from_slice(data);
 
         let mut seg = Vec::new();
-        seg.extend_from_slice(&MAGIC_CHUNKS.to_be_bytes());
+        seg.extend_from_slice(&segment::MAGIC_CHUNKS.to_be_bytes());
         seg.push(1);
         seg.extend_from_slice(&[0, 0, 0]);
         // `len` covers the body only, never the encoding byte.
@@ -278,6 +231,10 @@ mod tests {
     }
 
     fn reader_with(tag: &str, seg: Vec<u8>) -> (ChunkReader, std::path::PathBuf) {
+        reader_with_files(tag, &[seg])
+    }
+
+    fn reader_with_files(tag: &str, files: &[Vec<u8>]) -> (ChunkReader, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "tsdb-reader-chunks-{tag}-{}-{}",
             std::process::id(),
@@ -287,8 +244,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut file = std::fs::File::create(dir.join("000001")).unwrap();
-        file.write_all(&seg).unwrap();
+        for (i, seg) in files.iter().enumerate() {
+            let mut file = std::fs::File::create(dir.join(format!("{:06}", i + 1))).unwrap();
+            file.write_all(seg).unwrap();
+        }
         let reader = ChunkReader::open(&dir, true, false).unwrap();
         (reader, dir)
     }
@@ -381,6 +340,17 @@ mod tests {
         assert!(reader.chunk(FIRST).is_ok(), "the first record is readable");
         assert_eq!(reader.segment_count(), 1);
         assert!(reader.bytes() >= SEGMENT_HEADER_SIZE as u64);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multiple_segments_are_addressable_by_position() {
+        let first = segment_with(ENC_XOR, &[1]);
+        let second = segment_with(ENC_XOR, &[2]);
+        let (reader, dir) = reader_with_files("multi", &[first, second]);
+        assert_eq!(reader.segment_count(), 2);
+        assert_eq!(reader.chunk(FIRST).unwrap().data, &[1]);
+        assert_eq!(reader.chunk((1 << 32) | FIRST).unwrap().data, &[2]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
