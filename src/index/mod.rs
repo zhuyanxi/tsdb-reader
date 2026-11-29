@@ -9,9 +9,9 @@
 //!
 //! | Module | Responsibility |
 //! |--------|----------------|
-//! | [`toc`] | table of contents: section offsets, bounds and ordering |
-//! | [`symbols`] | symbol table (v1 inline refs, v2/v3 offset groups) |
-//! | [`series`] | series records, chunk metadata, sequential iterator |
+//! | `toc` | table of contents: section offsets, bounds and ordering |
+//! | `symbols` | symbol table (v1 inline refs, v2/v3 offset groups) |
+//! | `series` | series records, chunk metadata, sequential iterator |
 //! | `validation` | section boundary and layout checks |
 
 mod series;

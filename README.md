@@ -130,7 +130,8 @@ while let Some(sample) = iter.next_sample()? {
 # }
 ```
 
-A complete, working POC implementation can be found here: https://github.com/zhuyanxi/migrate-tsdb
+A complete, working POC implementation can be found at
+<https://github.com/zhuyanxi/migrate-tsdb>.
 
 ## Bounded decoding
 
@@ -258,7 +259,7 @@ cargo bench --bench rss -- --series 50000 --json
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see the [LICENSE file](https://github.com/zhuyanxi/tsdb-reader/blob/main/LICENSE).
 
 The chunk decoders in `src/chunkenc/` are a Rust port of Prometheus' TSDB
 encoders and stay under the Apache License 2.0 (see `LICENSE-APACHE` and

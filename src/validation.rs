@@ -5,12 +5,12 @@
 //! disk, every chunk reference against the segment it points into, and the
 //! tombstones against the index series space.
 //!
-//! The checks are split by cost. [`BlockReader::validate`] scans the index
-//! series section without resolving symbols and frames every referenced chunk
-//! record, but never decodes a sample or verifies a CRC it has not already
-//! verified at open. That is cheap enough for an export that wants to fail
-//! fast on a corrupt block, while [`BlockReader::validate_samples`] can be used
-//! when sample-level damage must be found too.
+//! [`BlockReader::validate`] scans the index series section without resolving
+//! symbols and frames every referenced chunk record, but never decodes a
+//! sample. That is cheap enough for an export that wants to fail fast on a
+//! corrupt block; sample-level damage still surfaces when a chunk is decoded,
+//! and [`crate::SampleIterator`] reports it with the series and chunk that
+//! produced it.
 
 use std::fmt;
 
