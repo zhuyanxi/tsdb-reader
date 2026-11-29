@@ -59,7 +59,10 @@ impl State {
         if sigbits == 0 {
             sigbits = 64;
         }
-        let trailing = 64 - new_leading - sigbits;
+        let trailing = 64u8
+            .checked_sub(new_leading)
+            .and_then(|v| v.checked_sub(sigbits))
+            .ok_or_else(|| Error::decode("XOR2 window wider than 64 bits"))?;
         self.leading = new_leading;
         self.trailing = trailing;
         let bits = br.read_bits(sigbits)?;
@@ -69,7 +72,10 @@ impl State {
     }
 
     fn reuse_window(&mut self, br: &mut BitReader<'_>) -> Result<()> {
-        let sz = 64 - self.leading - self.trailing;
+        let sz = 64u8
+            .checked_sub(self.leading)
+            .and_then(|v| v.checked_sub(self.trailing))
+            .ok_or_else(|| Error::decode("XOR2 window wider than 64 bits"))?;
         let bits = br.read_bits(sz)?;
         self.value = f64::from_bits(self.baseline.to_bits() ^ (bits << self.trailing));
         self.baseline = self.value;

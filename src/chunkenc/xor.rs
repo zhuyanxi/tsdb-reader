@@ -3,6 +3,23 @@
 use crate::error::{Error, Result};
 
 use super::bstream::BitReader;
+
+/// Number of significant bits left by a leading/trailing zero window.
+///
+/// Returns a decode error instead of underflowing when the two exceed 64,
+/// which corrupt data can produce.
+#[inline]
+fn window_bits(leading: u8, trailing: u8) -> Result<u8> {
+    match 64u8
+        .checked_sub(leading)
+        .and_then(|v| v.checked_sub(trailing))
+    {
+        Some(bits) => Ok(bits),
+        None => Err(Error::decode(format!(
+            "XOR window {leading}+{trailing} zero bits exceeds 64"
+        ))),
+    }
+}
 use super::decode_limits::DecodeLimits;
 use super::SampleSink;
 
@@ -19,8 +36,10 @@ pub(crate) fn xor_read(
         return Ok(());
     }
     if !br.read_bit()? {
-        // Reuse the previous leading/trailing zero window.
-        let mbits = 64 - *leading - *trailing;
+        // Reuse the previous leading/trailing zero window. A corrupt stream
+        // can leave the window wider than 64 bits, which must be an error and
+        // not a subtract overflow.
+        let mbits = window_bits(*leading, *trailing)?;
         let bits = br.read_bits(mbits)?;
         let v = value.to_bits() ^ (bits << *trailing);
         *value = f64::from_bits(v);
@@ -31,7 +50,10 @@ pub(crate) fn xor_read(
     if mbits == 0 {
         mbits = 64;
     }
-    let new_trailing = 64 - new_leading - mbits;
+    let new_trailing = 64u8
+        .checked_sub(new_leading)
+        .and_then(|v| v.checked_sub(mbits))
+        .ok_or_else(|| Error::decode("XOR window wider than 64 bits"))?;
     *leading = new_leading;
     *trailing = new_trailing;
     let bits = br.read_bits(mbits)?;
@@ -103,4 +125,30 @@ pub fn decode<S: SampleSink>(data: &[u8], limits: &DecodeLimits, sink: &mut S) -
         sink.push_float(t, value);
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_wider_than_64_bits_is_an_error() {
+        assert_eq!(window_bits(0, 0).unwrap(), 64);
+        assert_eq!(window_bits(11, 3).unwrap(), 50);
+        assert!(window_bits(31, 40).is_err());
+        assert!(window_bits(64, 1).is_err());
+        assert!(window_bits(0, 65).is_err());
+    }
+
+    /// A corrupt leading/trailing pair must be rejected rather than wrap.
+    #[test]
+    fn a_corrupt_window_does_not_underflow() {
+        let mut leading = 40u8;
+        let mut trailing = 40u8;
+        let mut value = 0.0f64;
+        // First bit 1, second bit 0 => reuse the (invalid) window.
+        let mut br = BitReader::new(&[0b1000_0000]);
+        let error = xor_read(&mut br, &mut value, &mut leading, &mut trailing).unwrap_err();
+        assert!(matches!(error, Error::Decode(_)), "{error}");
+    }
 }

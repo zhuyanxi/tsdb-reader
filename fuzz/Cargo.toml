@@ -1,0 +1,45 @@
+[package]
+name = "tsdb-reader-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone workspace: cargo-fuzz builds this crate with its own profile and
+# nightly toolchain, so it must not be pulled into the main crate's build.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tsdb-reader = { path = ".." }
+
+# Keep the corpus and artefacts out of the crate package.
+[[bin]]
+name = "chunk_decode"
+path = "fuzz_targets/chunk_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_parse"
+path = "fuzz_targets/index_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tombstones_parse"
+path = "fuzz_targets/tombstones_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_open"
+path = "fuzz_targets/block_open.rs"
+test = false
+doc = false
+bench = false
