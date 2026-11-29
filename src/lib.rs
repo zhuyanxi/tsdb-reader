@@ -14,7 +14,9 @@ pub mod tombstones;
 pub mod varint;
 
 pub use block::{BlockReader, ReaderOptions};
-pub use chunkenc::{HistogramSample, SampleSink, Span};
+pub use chunkenc::{
+    CounterResetHint, FloatHistogramSample, HistogramKind, IntHistogramSample, SampleSink, Span,
+};
 pub use chunks::ChunkReader;
 pub use chunks::ChunkSlice;
 pub use error::{Error, Result};

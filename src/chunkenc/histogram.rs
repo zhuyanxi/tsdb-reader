@@ -1,16 +1,30 @@
 //! Histogram / float histogram decoders, ported from
-//! `tsdb/chunkenc/histogram.go`, `float_histogram.go`, `histogram_st.go`
-//! and `histogram_meta.go`.
+//! `tsdb/chunkenc/histogram.go`, `float_histogram.go` and
+//! `histogram_meta.go`.
+//!
+//! Integer histograms are decoded with exact `u64`/`i64` arithmetic: the
+//! observation counts and bucket counts are never routed through `f64`, which
+//! would silently round everything above 2^53. Deltas are accumulated with
+//! wrapping arithmetic because that is what Prometheus' `int64` code does; a
+//! corrupt chunk can therefore never panic a debug build.
 
 use crate::error::{Error, Result};
 
 use super::bstream::BitReader;
 use super::varbit::{read_varbit_int, read_varbit_uint};
 use super::xor::xor_read;
-use super::{HistogramSample, SampleSink, Span, STALE_NAN_BITS};
+use super::{
+    CounterResetHint, FloatHistogramSample, HistogramKind, IntHistogramSample, SampleSink, Span,
+    STALE_NAN_BITS,
+};
 
 const CHUNK_HEADER_SIZE: usize = 3;
 const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
+/// Highest schema Prometheus reserves for future (higher resolution) sources.
+const SCHEMA_MAX_RESERVED: i32 = 52;
+const SCHEMA_MIN: i32 = -4;
+/// Guard against a corrupt span table making the decoder allocate unbounded.
+const MAX_BUCKETS: usize = 16_000_000;
 
 struct Layout {
     schema: i32,
@@ -21,7 +35,7 @@ struct Layout {
 }
 
 fn is_known_schema(schema: i32) -> bool {
-    (-4..=8).contains(&schema) || schema == CUSTOM_BUCKETS_SCHEMA
+    (SCHEMA_MIN..=SCHEMA_MAX_RESERVED).contains(&schema) || schema == CUSTOM_BUCKETS_SCHEMA
 }
 
 fn read_zero_threshold(br: &mut BitReader<'_>) -> Result<f64> {
@@ -97,7 +111,8 @@ fn count_buckets(spans: &[Span]) -> usize {
 
 struct Header {
     total: u64,
-    reset_hint: u8,
+    /// Raw 2-bit counter-reset header.
+    reset_hint: CounterResetHint,
     st_known: bool,
     st_change_on: u8,
 }
@@ -110,12 +125,17 @@ fn header(data: &[u8], st_encoding: bool) -> Result<Header> {
     let (total, reset_hint, st_known, st_change_on) = if st_encoding {
         (
             (raw_count & 0x3fff) as u64,
-            (data[0] & 0xc0) >> 6,
+            CounterResetHint::from_header_bits((data[0] & 0xc0) >> 6),
             data[2] & 0x80 != 0,
             data[2] & 0x7f,
         )
     } else {
-        (raw_count as u64, (data[2] & 0xc0) >> 6, false, 0)
+        (
+            raw_count as u64,
+            CounterResetHint::from_header_bits((data[2] & 0xc0) >> 6),
+            false,
+            0,
+        )
     };
     Ok(Header {
         total,
@@ -185,14 +205,15 @@ struct IntState {
     trailing: u8,
     st: i64,
     st_diff: i64,
-    /// First-order bucket deltas (Prometheus `pBuckets`).
+    /// First-order bucket deltas (Prometheus `pBuckets`, `nBuckets`).
     pos_delta: Vec<i64>,
     neg_delta: Vec<i64>,
-    /// Second-order deltas (Prometheus `pBucketsDelta`).
+    /// Second-order deltas (Prometheus `pBucketsDelta`, `nBucketsDelta`).
     pos_dod: Vec<i64>,
     neg_dod: Vec<i64>,
-    pos_abs: Vec<f64>,
-    neg_abs: Vec<f64>,
+    /// Absolute bucket counts, accumulated in int64 to stay exact.
+    pos_counts: Vec<i64>,
+    neg_counts: Vec<i64>,
 }
 
 /// Decodes an integer histogram chunk (optionally with ST).
@@ -206,7 +227,7 @@ pub fn decode_int<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -
     let layout = read_layout(&mut br)?;
     let np = count_buckets(&layout.pos_spans);
     let nn = count_buckets(&layout.neg_spans);
-    if np + nn > 16_000_000 {
+    if np.saturating_add(nn) > MAX_BUCKETS {
         return Err(Error::decode("histogram has too many buckets"));
     }
 
@@ -226,24 +247,11 @@ pub fn decode_int<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -
         neg_delta: vec![0; nn],
         pos_dod: vec![0; np],
         neg_dod: vec![0; nn],
-        pos_abs: vec![0.0; np],
-        neg_abs: vec![0.0; nn],
+        pos_counts: vec![0; np],
+        neg_counts: vec![0; nn],
     };
 
-    let mut current: i64 = 0;
-    for i in 0..np {
-        let v = read_varbit_int(&mut br)?;
-        st.pos_delta[i] = v;
-        current += v;
-        st.pos_abs[i] = current as f64;
-    }
-    current = 0;
-    for i in 0..nn {
-        let v = read_varbit_int(&mut br)?;
-        st.neg_delta[i] = v;
-        current += v;
-        st.neg_abs[i] = current as f64;
-    }
+    accumulate_first_sample(&mut st, &mut br)?;
 
     let mut num_read = 1u64;
     decode_st(
@@ -256,42 +264,27 @@ pub fn decode_int<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -
         &mut st.st,
         &mut st.st_diff,
     )?;
-    push_int(sink, &layout, &st, hdr.reset_hint);
+    push_int(sink, &layout, &st, hdr.reset_hint, num_read);
 
     while num_read < hdr.total {
         let prev_t = st.t;
         let t_dod = read_varbit_int(&mut br)?;
-        st.t_delta += t_dod;
+        st.t_delta = st.t_delta.wrapping_add(t_dod);
         st.t = st.t.wrapping_add(st.t_delta);
 
         let count_dod = read_varbit_int(&mut br)?;
-        st.count_delta += count_dod;
+        st.count_delta = st.count_delta.wrapping_add(count_dod);
         st.count = (st.count as i64).wrapping_add(st.count_delta) as u64;
 
         let zero_dod = read_varbit_int(&mut br)?;
-        st.zero_delta += zero_dod;
+        st.zero_delta = st.zero_delta.wrapping_add(zero_dod);
         st.zero_count = (st.zero_count as i64).wrapping_add(st.zero_delta) as u64;
 
         xor_read(&mut br, &mut st.sum, &mut st.leading, &mut st.trailing)?;
         let stale = st.sum.to_bits() == STALE_NAN_BITS;
 
         if !stale {
-            let mut current: i64 = 0;
-            for i in 0..np {
-                let dod = read_varbit_int(&mut br)?;
-                st.pos_dod[i] += dod;
-                st.pos_delta[i] += st.pos_dod[i];
-                current += st.pos_delta[i];
-                st.pos_abs[i] = current as f64;
-            }
-            current = 0;
-            for i in 0..nn {
-                let dod = read_varbit_int(&mut br)?;
-                st.neg_dod[i] += dod;
-                st.neg_delta[i] += st.neg_dod[i];
-                current += st.neg_delta[i];
-                st.neg_abs[i] = current as f64;
-            }
+            accumulate_buckets(&mut st, &mut br)?;
         }
 
         num_read += 1;
@@ -307,52 +300,130 @@ pub fn decode_int<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S) -
         )?;
 
         if stale {
-            push_stale(sink, st.t, st.st, st.sum, hdr.reset_hint);
+            push_stale(sink, HistogramKind::Int, st.t, st.st, st.sum);
         } else {
-            push_int(sink, &layout, &st, hdr.reset_hint);
+            push_int(sink, &layout, &st, hdr.reset_hint, num_read);
         }
     }
 
     Ok(hdr.total)
 }
 
-fn push_int<S: SampleSink>(sink: &mut S, layout: &Layout, st: &IntState, reset_hint: u8) {
-    let sample = HistogramSample {
+/// Reads the raw (non-delta) first sample of an integer histogram chunk.
+fn accumulate_first_sample(st: &mut IntState, br: &mut BitReader<'_>) -> Result<()> {
+    let mut current: i64 = 0;
+    for i in 0..st.pos_delta.len() {
+        let v = read_varbit_int(br)?;
+        st.pos_delta[i] = v;
+        current = current.wrapping_add(v);
+        st.pos_counts[i] = current;
+    }
+    current = 0;
+    for i in 0..st.neg_delta.len() {
+        let v = read_varbit_int(br)?;
+        st.neg_delta[i] = v;
+        current = current.wrapping_add(v);
+        st.neg_counts[i] = current;
+    }
+    Ok(())
+}
+
+/// Advances every bucket by one sample using first- and second-order deltas.
+fn accumulate_buckets(st: &mut IntState, br: &mut BitReader<'_>) -> Result<()> {
+    let mut current: i64 = 0;
+    for i in 0..st.pos_delta.len() {
+        st.pos_dod[i] = st.pos_dod[i].wrapping_add(read_varbit_int(br)?);
+        st.pos_delta[i] = st.pos_delta[i].wrapping_add(st.pos_dod[i]);
+        current = current.wrapping_add(st.pos_delta[i]);
+        st.pos_counts[i] = current;
+    }
+    current = 0;
+    for i in 0..st.neg_delta.len() {
+        st.neg_dod[i] = st.neg_dod[i].wrapping_add(read_varbit_int(br)?);
+        st.neg_delta[i] = st.neg_delta[i].wrapping_add(st.neg_dod[i]);
+        current = current.wrapping_add(st.neg_delta[i]);
+        st.neg_counts[i] = current;
+    }
+    Ok(())
+}
+
+fn push_int<S: SampleSink>(
+    sink: &mut S,
+    layout: &Layout,
+    st: &IntState,
+    chunk_hint: CounterResetHint,
+    num_read: u64,
+) {
+    let sample = IntHistogramSample {
         ts: st.t,
         st: st.st,
-        count: st.count as f64,
-        zero_count: st.zero_count as f64,
+        count: st.count,
+        zero_count: st.zero_count,
         sum: st.sum,
         schema: layout.schema,
         zero_threshold: layout.zero_threshold,
         pos_spans: &layout.pos_spans,
         neg_spans: &layout.neg_spans,
-        pos_buckets: &st.pos_abs,
-        neg_buckets: &st.neg_abs,
+        pos_counts: &st.pos_counts,
+        neg_counts: &st.neg_counts,
+        pos_deltas: &st.pos_delta,
+        neg_deltas: &st.neg_delta,
         custom_values: &layout.custom_values,
-        reset_hint,
+        chunk_reset_hint: chunk_hint,
+        counter_reset_hint: CounterResetHint::for_sample(chunk_hint, num_read),
     };
-    sink.push_histogram(&sample);
+    sink.push_int_histogram(&sample);
 }
 
-fn push_stale<S: SampleSink>(sink: &mut S, ts: i64, st: i64, sum: f64, reset_hint: u8) {
-    let empty: [f64; 0] = [];
-    let sample = HistogramSample {
-        ts,
-        st,
-        count: 0.0,
-        zero_count: 0.0,
-        sum,
-        schema: 0,
-        zero_threshold: 0.0,
-        pos_spans: &[],
-        neg_spans: &[],
-        pos_buckets: &empty,
-        neg_buckets: &empty,
-        custom_values: &[],
-        reset_hint,
-    };
-    sink.push_histogram(&sample);
+/// Emits a stale marker.
+///
+/// Prometheus' `AtHistogram`/`AtFloatHistogram` return a histogram whose only
+/// populated field is `Sum` for a stale sample: schema, layout and counts are
+/// zeroed there too, so this mirrors it instead of leaking the previous
+/// sample's layout.
+fn push_stale<S: SampleSink>(sink: &mut S, kind: HistogramKind, ts: i64, st: i64, sum: f64) {
+    match kind {
+        HistogramKind::Int => {
+            let sample = IntHistogramSample {
+                ts,
+                st,
+                count: 0,
+                zero_count: 0,
+                sum,
+                schema: 0,
+                zero_threshold: 0.0,
+                pos_spans: &[],
+                neg_spans: &[],
+                pos_counts: &[],
+                neg_counts: &[],
+                pos_deltas: &[],
+                neg_deltas: &[],
+                custom_values: &[],
+                chunk_reset_hint: CounterResetHint::Unknown,
+                counter_reset_hint: CounterResetHint::Unknown,
+            };
+            sink.push_int_histogram(&sample);
+        }
+        HistogramKind::Float => {
+            let sample = FloatHistogramSample {
+                ts,
+                st,
+                count: 0.0,
+                zero_count: 0.0,
+                sum,
+                schema: 0,
+                zero_threshold: 0.0,
+                pos_spans: &[],
+                neg_spans: &[],
+                pos_buckets: &[],
+                neg_buckets: &[],
+                custom_values: &[],
+                chunk_reset_hint: CounterResetHint::Unknown,
+                counter_reset_hint: CounterResetHint::Unknown,
+            };
+            sink.push_float_histogram(&sample);
+        }
+    }
 }
 
 struct FloatState {
@@ -388,7 +459,7 @@ pub fn decode_float<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S)
     let layout = read_layout(&mut br)?;
     let np = count_buckets(&layout.pos_spans);
     let nn = count_buckets(&layout.neg_spans);
-    if np + nn > 16_000_000 {
+    if np.saturating_add(nn) > MAX_BUCKETS {
         return Err(Error::decode("histogram has too many buckets"));
     }
 
@@ -432,12 +503,12 @@ pub fn decode_float<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S)
         &mut st.st,
         &mut st.st_diff,
     )?;
-    push_float(sink, &layout, &st, hdr.reset_hint);
+    push_float(sink, &layout, &st, hdr.reset_hint, num_read);
 
     while num_read < hdr.total {
         let prev_t = st.t;
         let t_dod = read_varbit_int(&mut br)?;
-        st.t_delta += t_dod;
+        st.t_delta = st.t_delta.wrapping_add(t_dod);
         st.t = st.t.wrapping_add(st.t_delta);
 
         xor_read(
@@ -487,17 +558,23 @@ pub fn decode_float<S: SampleSink>(data: &[u8], st_encoding: bool, sink: &mut S)
         )?;
 
         if stale {
-            push_stale(sink, st.t, st.st, st.sum, hdr.reset_hint);
+            push_stale(sink, HistogramKind::Float, st.t, st.st, st.sum);
         } else {
-            push_float(sink, &layout, &st, hdr.reset_hint);
+            push_float(sink, &layout, &st, hdr.reset_hint, num_read);
         }
     }
 
     Ok(hdr.total)
 }
 
-fn push_float<S: SampleSink>(sink: &mut S, layout: &Layout, st: &FloatState, reset_hint: u8) {
-    let sample = HistogramSample {
+fn push_float<S: SampleSink>(
+    sink: &mut S,
+    layout: &Layout,
+    st: &FloatState,
+    chunk_hint: CounterResetHint,
+    num_read: u64,
+) {
+    let sample = FloatHistogramSample {
         ts: st.t,
         st: st.st,
         count: st.count,
@@ -510,7 +587,83 @@ fn push_float<S: SampleSink>(sink: &mut S, layout: &Layout, st: &FloatState, res
         pos_buckets: &st.pos_buckets,
         neg_buckets: &st.neg_buckets,
         custom_values: &layout.custom_values,
-        reset_hint,
+        chunk_reset_hint: chunk_hint,
+        counter_reset_hint: CounterResetHint::for_sample(chunk_hint, num_read),
     };
-    sink.push_histogram(&sample);
+    sink.push_float_histogram(&sample);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_range_matches_prometheus() {
+        assert!(is_known_schema(-4));
+        assert!(is_known_schema(8));
+        assert!(is_known_schema(52), "reserved high-resolution schemas");
+        assert!(is_known_schema(CUSTOM_BUCKETS_SCHEMA));
+        assert!(!is_known_schema(-5));
+        assert!(!is_known_schema(53));
+        assert!(!is_known_schema(-52));
+    }
+
+    #[test]
+    fn bucket_accumulation_is_exact_above_f64_precision() {
+        // 2^60 + 3 observations cannot be represented as f64; the int64 path
+        // must keep every bit.
+        let mut st = IntState {
+            t: 0,
+            t_delta: 0,
+            count: (1u64 << 60) + 3,
+            count_delta: 0,
+            zero_count: 0,
+            zero_delta: 0,
+            sum: 0.0,
+            leading: 0,
+            trailing: 0,
+            st: 0,
+            st_diff: 0,
+            pos_delta: vec![1i64 << 55, 1i64 << 40],
+            neg_delta: vec![0],
+            pos_dod: vec![0; 2],
+            neg_dod: vec![1],
+            pos_counts: vec![1i64 << 55, (1i64 << 55) + (1i64 << 40)],
+            neg_counts: vec![0],
+        };
+        let mut br = BitReader::new(&[0u8; 16]);
+        accumulate_buckets(&mut st, &mut br).unwrap();
+        // Deltas unchanged (dod == 0) and absolute counts stay exact.
+        assert_eq!(st.pos_counts[0], 1i64 << 55);
+        assert_eq!(st.pos_counts[1], (1i64 << 55) + (1i64 << 40));
+        assert_eq!(st.count, (1u64 << 60) + 3);
+    }
+
+    #[test]
+    fn overflow_wraps_instead_of_panicking() {
+        let mut st = IntState {
+            t: 0,
+            t_delta: 0,
+            count: 0,
+            count_delta: 0,
+            zero_count: 0,
+            zero_delta: 0,
+            sum: 0.0,
+            leading: 0,
+            trailing: 0,
+            st: 0,
+            st_diff: 0,
+            pos_delta: vec![i64::MAX],
+            neg_delta: Vec::new(),
+            pos_dod: vec![i64::MAX],
+            neg_dod: Vec::new(),
+            pos_counts: vec![i64::MAX],
+            neg_counts: Vec::new(),
+        };
+        let mut br = BitReader::new(&[0u8; 8]);
+        // Must not panic in debug: wrapping_add matches Go's int64 semantics.
+        accumulate_buckets(&mut st, &mut br).unwrap();
+        // MAX + MAX wraps to -2 in two's complement, exactly like Go.
+        assert_eq!(st.pos_counts[0], -2);
+    }
 }

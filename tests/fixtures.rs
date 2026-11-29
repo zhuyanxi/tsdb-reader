@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use tsdb_reader::chunkenc::{self, HistogramSample, SampleSink, Span};
+use tsdb_reader::chunkenc::{
+    self, FloatHistogramSample, HistogramKind, IntHistogramSample, SampleSink, Span,
+};
 use tsdb_reader::{BlockReader, ReaderOptions};
 
 fn fixture_dir() -> PathBuf {
@@ -73,6 +75,11 @@ struct BlockGT {
 struct Collector {
     floats: Vec<(i64, u64)>,
     hists: Vec<OwnedHist>,
+    /// Kind of every histogram sample, in the order they were pushed.
+    kinds: Vec<HistogramKind>,
+    /// Exact integer counts, kept alongside the float view for the fixtures
+    /// that exercise values above 2^53.
+    exact_counts: Vec<(u64, u64, Vec<i64>, Vec<i64>)>,
 }
 
 #[allow(dead_code)]
@@ -90,7 +97,8 @@ struct OwnedHist {
     pos_buckets: Vec<f64>,
     neg_buckets: Vec<f64>,
     custom_values: Vec<f64>,
-    reset_hint: u8,
+    chunk_reset_hint: u8,
+    counter_reset_hint: u8,
 }
 
 impl SampleSink for Collector {
@@ -98,7 +106,42 @@ impl SampleSink for Collector {
         self.floats.push((ts, value.to_bits()));
     }
 
-    fn push_histogram(&mut self, h: &HistogramSample<'_>) {
+    fn push_int_histogram(&mut self, h: &IntHistogramSample<'_>) {
+        // The deltas must accumulate to the absolute counts the sink sees.
+        let mut running = 0i64;
+        for d in h.pos_deltas {
+            running += *d;
+        }
+        if let Some(last) = h.pos_counts.last() {
+            assert_eq!(running, *last, "positive deltas do not accumulate");
+        }
+        self.kinds.push(HistogramKind::Int);
+        self.exact_counts.push((
+            h.count,
+            h.zero_count,
+            h.pos_counts.to_vec(),
+            h.neg_counts.to_vec(),
+        ));
+        self.hists.push(OwnedHist {
+            t: h.ts,
+            st: h.st,
+            count: h.count as f64,
+            zero_count: h.zero_count as f64,
+            sum: h.sum,
+            schema: h.schema,
+            zero_threshold: h.zero_threshold,
+            pos_spans: h.pos_spans.to_vec(),
+            neg_spans: h.neg_spans.to_vec(),
+            pos_buckets: h.pos_counts.iter().map(|c| *c as f64).collect(),
+            neg_buckets: h.neg_counts.iter().map(|c| *c as f64).collect(),
+            custom_values: h.custom_values.to_vec(),
+            chunk_reset_hint: h.chunk_reset_hint.as_u8(),
+            counter_reset_hint: h.counter_reset_hint.as_u8(),
+        });
+    }
+
+    fn push_float_histogram(&mut self, h: &FloatHistogramSample<'_>) {
+        self.kinds.push(HistogramKind::Float);
         self.hists.push(OwnedHist {
             t: h.ts,
             st: h.st,
@@ -112,7 +155,8 @@ impl SampleSink for Collector {
             pos_buckets: h.pos_buckets.to_vec(),
             neg_buckets: h.neg_buckets.to_vec(),
             custom_values: h.custom_values.to_vec(),
-            reset_hint: h.reset_hint,
+            chunk_reset_hint: h.chunk_reset_hint.as_u8(),
+            counter_reset_hint: h.counter_reset_hint.as_u8(),
         });
     }
 }
@@ -184,7 +228,7 @@ fn block_matches_prometheus_ground_truth() {
             let outcome = chunkenc::decode(slice.encoding, slice.data, &mut sink).unwrap();
             assert!(outcome.samples() > 0, "empty chunk in fixture");
             total_floats += outcome.floats;
-            total_hists += outcome.histograms;
+            total_hists += outcome.histograms();
         }
 
         let got_floats: Vec<(i64, u64)> = sink.floats.clone();
@@ -346,4 +390,3 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
         .collect()
 }
-

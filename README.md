@@ -95,7 +95,9 @@ into a sink of your own.
 # #[cfg(feature = "meta")]
 # {
 use std::path::Path;
-use tsdb_reader::chunkenc::{self, HistogramSample, SampleSink};
+use tsdb_reader::chunkenc::{
+    self, FloatHistogramSample, IntHistogramSample, SampleSink,
+};
 use tsdb_reader::{BlockReader, ReaderOptions};
 
 #[derive(Default)]
@@ -104,7 +106,10 @@ impl SampleSink for PrintSink {
     fn push_float(&mut self, ts: i64, value: f64) {
         println!("{ts} {value}");
     }
-    fn push_histogram(&mut self, _h: &HistogramSample<'_>) {}
+    fn push_int_histogram(&mut self, h: &IntHistogramSample<'_>) {
+        println!("{} histogram count={}", h.ts, h.count);
+    }
+    fn push_float_histogram(&mut self, _h: &FloatHistogramSample<'_>) {}
 }
 
 let block = BlockReader::open(
