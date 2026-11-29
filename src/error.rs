@@ -29,6 +29,10 @@ pub enum Error {
     /// A chunk payload could not be decoded.
     #[error("chunk decode error: {0}")]
     Decode(String),
+    /// The data contradicts itself: a checksum is fine but the structure, the
+    /// metadata or the cross-references do not add up.
+    #[error("corrupt data: {0}")]
+    Corrupt(String),
     /// A format version or chunk encoding this crate does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),
@@ -44,6 +48,26 @@ impl Error {
     pub fn decode(msg: impl fmt::Display) -> Self {
         Error::Decode(msg.to_string())
     }
+
+    /// Builds [`Error::Corrupt`] from anything displayable.
+    pub fn corrupt(msg: impl fmt::Display) -> Self {
+        Error::Corrupt(msg.to_string())
+    }
+
+    /// True when the bytes are malformed or inconsistent.
+    ///
+    /// The usual response is to skip the block and keep going; IO and
+    /// unsupported-version errors are not covered.
+    pub fn is_corruption(&self) -> bool {
+        matches!(
+            self,
+            Error::Format(_)
+                | Error::Checksum(_)
+                | Error::Eof(_)
+                | Error::Decode(_)
+                | Error::Corrupt(_)
+        )
+    }
 }
 
 #[cfg(test)]
@@ -54,6 +78,16 @@ mod tests {
     fn constructors_keep_the_message() {
         assert!(matches!(Error::format("x"), Error::Format(ref m) if m == "x"));
         assert!(matches!(Error::decode("y"), Error::Decode(ref m) if m == "y"));
+        assert!(matches!(Error::corrupt("z"), Error::Corrupt(ref m) if m == "z"));
+    }
+
+    #[test]
+    fn corruption_is_classified() {
+        assert!(Error::format("x").is_corruption());
+        assert!(Error::corrupt("x").is_corruption());
+        assert!(Error::Eof(3).is_corruption());
+        assert!(!Error::Unsupported("v9".into()).is_corruption());
+        assert!(!Error::from(std::io::Error::other("disk")).is_corruption());
     }
 
     #[test]

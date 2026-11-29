@@ -11,6 +11,7 @@ pub mod index;
 pub mod meta;
 mod storage;
 pub mod tombstones;
+pub mod validation;
 pub mod varint;
 
 pub use block::{BlockReader, ReaderOptions};
@@ -25,3 +26,4 @@ pub use index::{ChunkMeta, IndexReader, IndexStats, SeriesIter, SeriesRef};
 pub use meta::discover_blocks;
 pub use meta::{BlockInfo, BlockMeta, BlockStats};
 pub use tombstones::Tombstones;
+pub use validation::{Finding, Severity, ValidationReport};

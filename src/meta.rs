@@ -9,8 +9,16 @@ use std::path::Path;
 #[cfg(feature = "meta")]
 use crate::error::{Error, Result};
 
+/// The only `meta.json` format version Prometheus writes.
+///
+/// This is **not** the index format version: Prometheus hardcodes this field
+/// to 1 in `writeMetaFile` while the index header independently carries
+/// version 1, 2 or 3. Code that compares the two will report false positives,
+/// so [`crate::BlockReader::validate`] only warns when the field differs.
+pub const META_VERSION: i32 = 1;
+
 fn default_version() -> i32 {
-    1
+    META_VERSION
 }
 
 /// Sample, series and chunk counters copied from `meta.json`.
@@ -100,7 +108,10 @@ pub struct BlockMeta {
     /// Compaction lineage.
     #[serde(default)]
     pub compaction: BlockMetaCompaction,
-    /// Index format version the block was written with.
+    /// `meta.json` format version, not the index version.
+    ///
+    /// Prometheus always writes 1 here; the index format version lives in the
+    /// index header and is exposed as [`crate::IndexReader::version`].
     #[serde(default = "default_version")]
     pub version: i32,
 }
