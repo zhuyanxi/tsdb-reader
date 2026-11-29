@@ -1,12 +1,22 @@
 # tsdb-reader
 
-Zero-copy, read-only parser for [Prometheus TSDB](https://github.com/prometheus/prometheus/tree/main/tsdb) blocks.
+A read-only, zero-copy, memory-efficient **Prometheus TSDB block reader** written in Rust.
 
-The crate implements exactly what a full sequential export needs — index TOC and
-symbols, series traversal, chunk segment access with CRC32C validation, all chunk
-encodings and tombstones filtering — and nothing more. It is an independent
-library so other tools can read blocks without reimplementing the on-disk
-formats.
+The crate reads persisted blocks and nothing else: it does not write, does not
+run queries, and does not depend on a query engine or a storage engine. That
+makes it usable as the bottom layer of a migration tool, an exporter to
+Parquet/DuckDB, a PromQL series source, or any other consumer that needs the
+bytes Prometheus wrote.
+
+## Goals
+
+1. **Correctness** — every format detail of a Prometheus block is preserved:
+   index v1/v2/v3, all chunk encodings, integer *and* float histograms with
+   exact counts, tombstone intervals, stale markers.
+2. **Efficiency** — mmap-backed reads, lazy iteration and bounded memory: a
+   block larger than RAM streams at a constant footprint.
+3. **Reusability** — no DuckDB, Arrow or PromQL in here. Downstream crates can
+   depend on this one without inheriting anything.
 
 ## What it supports
 
@@ -14,7 +24,9 @@ formats.
 |------|----------|
 | Index format | v1, v2, v3 (Prometheus 2.x–3.x) |
 | Chunk encodings | XOR, XOR2, histogram, float histogram, and their `ST` variants |
-| Tombstones | v1, closed intervals, merged on load |
+| Histograms | integer histograms with exact `u64`/`i64` counts, float histograms, custom buckets, counter-reset hints, stale markers |
+| Tombstones | v1, closed intervals, merged on load, applied by the sample iterator |
+| Validation | TOC/section bounds, series framing invariants, segment numbering, metadata cross-checks |
 | Layout | Prometheus data directory or a single block directory |
 
 ## What it does **not** support
@@ -26,69 +38,24 @@ formats.
 - `no_std` or `wasm32-unknown-unknown`: the crate maps files with `memmap2` and
   relies on `std::fs`.
 
-## Cargo features
+## Module layout
 
-All three are enabled by default. `default-features = false` leaves only
-`serde` and `thiserror`, which the type definitions need.
+| Module | Responsibility | Not responsible for |
+|--------|----------------|---------------------|
+| `meta` | `meta.json` parsing and block discovery | query execution |
+| `index` | TOC, symbols, series records, exact counts | chunk decoding |
+| `chunks` | segment files, record framing, CRC32C | sample decoding |
+| `chunkenc` | XOR/XOR2/histogram decoders, decode limits | block deletion semantics |
+| `tombstones` | deletion intervals and lookups | sample iteration |
+| `block` | wiring index + chunks + tombstones together | PromQL |
+| `sample_iter` | cross-chunk iteration, range and tombstone filtering | DuckDB writes |
+| `validation` | cross-file consistency checks | payload decoding |
+| `storage` | mmap / owned-buffer abstraction | business logic |
 
-| Feature | Default | Pulls in | Turn it off to |
-|---------|---------|----------|----------------|
-| `mmap` | on | `memmap2` | drop the memory-mapping dependency and read segments into owned buffers |
-| `crc` | on | `crc32c` | skip checksum verification entirely and drop the CRC dependency |
-| `meta` | on | `serde_json` | drop JSON parsing and supply `BlockMeta` from your own store |
+## Two API levels
 
-The features are independent: any combination compiles and is tested in CI.
-
-What changes without them:
-
-- **`mmap` off** — `IndexReader::open` and `ChunkReader::open` read files into
-  memory instead of mapping them. `IndexReader::from_bytes` and
-  `ChunkReader::from_segments` accept buffers either way, so object-store and
-  in-memory pipelines are unaffected. `IndexReader::from_mmap` only exists with
-  the feature on.
-- **`crc` off** — `ReaderOptions::verify_crc` and the `verify_crc` arguments
-  become no-ops; `Error::Checksum` is never produced. Corrupt data then surfaces
-  as a parse error, or not at all.
-- **`meta` off** — `read_meta`, `discover_blocks` and `BlockReader::open` are
-  not compiled. Use `BlockReader::open_with_meta(path, meta, opts)` or
-  `BlockReader::open_info(info, opts)` instead.
-
-## Install
-
-```toml
-[dependencies]
-tsdb-reader = "0.1"
-```
-
-## Example
-
-```rust,no_run
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# #[cfg(feature = "meta")]
-# {
-use std::path::Path;
-use tsdb_reader::{BlockReader, ReaderOptions, discover_blocks};
-
-let blocks = discover_blocks(Path::new("/var/lib/prometheus/data"))?;
-
-for info in &blocks {
-    let block = BlockReader::open(&info.path, ReaderOptions::default())?;
-    println!(
-        "{}: {} series, {} chunks, {}..{}",
-        block.block_id(),
-        block.meta().stats.num_series,
-        block.meta().stats.num_chunks,
-        block.meta().min_time,
-        block.meta().max_time,
-    );
-}
-# }
-# Ok(())
-# }
-```
-
-Decoding samples is a two-step process: walk the series, then decode each chunk
-into a sink of your own.
+**Low level** — walk series, fetch a chunk, decode it into your own sink. Use
+this when you want to batch a whole chunk, or to reorder work across threads.
 
 ```rust,no_run
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -130,21 +97,164 @@ for series in block.series(0) {
 # }
 ```
 
+**High level** — `SampleIterator` does the traversal for you: series in index
+order, chunks in time order, tombstones applied, one chunk in memory at a time.
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "meta")]
+# {
+use tsdb_reader::{BlockReader, ReaderOptions, SampleValue, TimeRange};
+
+let block = BlockReader::open(
+    "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
+    ReaderOptions::default(),
+)?;
+
+let mut iter = block.samples(TimeRange::new(1_700_000_000_000, 1_700_003_600_000));
+while let Some(sample) = iter.next_sample()? {
+    match sample.value {
+        SampleValue::Float(v) => {
+            println!("{} {} {}", sample.timestamp, sample.series.metric_name().unwrap_or(""), v)
+        }
+        SampleValue::IntHistogram(h) => {
+            println!("{} histogram count={}", sample.timestamp, h.count)
+        }
+        SampleValue::FloatHistogram(h) => {
+            println!("{} float histogram count={}", sample.timestamp, h.count)
+        }
+    }
+}
+# }
+# Ok(())
+# }
+```
+
 A complete, working POC implementation can be found here: https://github.com/zhuyanxi/migrate-tsdb
+
+## Bounded decoding
+
+Every count a chunk declares (samples, spans, buckets, custom bounds) comes
+from the file, so `chunkenc::DecodeLimits` caps all of them *before* anything is
+allocated. Defaults accept anything Prometheus writes; use
+`chunkenc::decode_with_limits` to tighten them for untrusted input or widen
+them for unusual blocks, and `DecodeLimits::UNLIMITED` only for data you
+already trust.
+
+## Validating a block
+
+Opening a block validates each file on its own. `BlockReader::validate`
+cross-checks them and returns a report with warning/error findings:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "meta")]
+# {
+use tsdb_reader::{BlockReader, ReaderOptions};
+
+let block = BlockReader::open(
+    "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
+    ReaderOptions::default(),
+)?;
+let report = block.validate()?;
+for finding in &report.findings {
+    eprintln!("{finding:?}");
+}
+report.into_result()?; // fail on any finding, warnings included
+# }
+# Ok(())
+# }
+```
+
+It checks TOC section bounds and ordering, the series framing invariants
+(alignment, payload bounds, monotonic chunk times and references), segment
+numbering and record tiling, `meta.json` stats against an index scan, every
+chunk reference against its segment, and tombstone references/intervals.
+
+Note that `meta.json`'s `version` is the **meta** format version (Prometheus
+always writes 1); the index format version lives in the index header and is
+exposed as `IndexReader::version`.
+
+## Cargo features
+
+All three are enabled by default. `default-features = false` leaves only
+`serde` and `thiserror`, which the type definitions need.
+
+| Feature | Default | Pulls in | Turn it off to |
+|---------|---------|----------|----------------|
+| `mmap` | on | `memmap2` | drop the memory-mapping dependency and read segments into owned buffers |
+| `crc` | on | `crc32c` | skip checksum verification entirely and drop the CRC dependency |
+| `meta` | on | `serde_json` | drop JSON parsing and supply `BlockMeta` from your own store |
+
+The features are independent: any combination compiles and is tested in CI.
+
+What changes without them:
+
+- **`mmap` off** — `IndexReader::open` and `ChunkReader::open` read files into
+  memory instead of mapping them. `IndexReader::from_bytes` and
+  `ChunkReader::from_segments` accept buffers either way, so object-store and
+  in-memory pipelines are unaffected. `IndexReader::from_mmap` only exists with
+  the feature on.
+- **`crc` off** — `ReaderOptions::verify_crc` and the `verify_crc` arguments
+  become no-ops; `Error::Checksum` is never produced. Corrupt data then surfaces
+  as a parse error, or not at all.
+- **`meta` off** — `read_meta`, `discover_blocks` and `BlockReader::open` are
+  not compiled. Use `BlockReader::open_with_meta(path, meta, opts)` or
+  `BlockReader::open_info(info, opts)` instead.
+
+## Discover and open
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "meta")]
+# {
+use std::path::Path;
+use tsdb_reader::{BlockReader, ReaderOptions, discover_blocks};
+
+let blocks = discover_blocks(Path::new("/var/lib/prometheus/data"))?;
+
+for info in &blocks {
+    let block = BlockReader::open(&info.path, ReaderOptions::default())?;
+    println!(
+        "{}: {} series, {} chunks, {}..{}",
+        block.block_id(),
+        block.meta().stats.num_series,
+        block.meta().stats.num_chunks,
+        block.meta().min_time,
+        block.meta().max_time,
+    );
+}
+# }
+# Ok(())
+# }
+```
 
 ## Threading model
 
 `ChunkReader` is `Send + Sync`: chunk segments can be decoded from several
 threads at once (`BlockReader::chunk_reader()` or `into_parts()`).
 `IndexReader` and therefore `BlockReader` are `Send` but **not `Sync`** — the
-symbol cache is a `RefCell`, so index traversal must stay on one thread.
+symbol cache is a `RefCell`, so index traversal must stay on one thread. A
+worker that needs its own iterator gets one from `into_parts()` and
+`SampleIterator::new`.
 
 ## Verification
 
-Every byte-level detail is cross-checked against fixtures generated by the
-upstream Prometheus implementation. The small golden block and chunk fixtures
-ship in `tests/data`, so `cargo test` works from a checkout or package tarball
-without Go or other repositories.
+- `tests/data` holds golden fixtures generated by the upstream Prometheus
+  implementation (`fixtures/gen`): a block, one chunk fixture per encoding, and
+  a second block written through Prometheus' chunk/index/tombstone writers with
+  a full reference dump.
+- `tests/differential.rs` compares labels, series references, every sample
+  (bit-exact for floats, exact `u64`/`i64` for integer histograms) and every
+  tombstone interval against that dump.
+- `tests/robustness.rs` truncates and bit-flips every fixture and requires an
+  error instead of a panic; `fuzz/` has cargo-fuzz targets for the same paths.
+- `benches/rss.rs` reports throughput and peak RSS for a full read pass.
+
+```sh
+cargo test
+cargo bench --bench rss -- --series 50000 --json
+```
 
 ## License
 
