@@ -234,6 +234,23 @@ pub fn encoding_name(enc: u8) -> &'static str {
     }
 }
 
+/// True when this crate can decode the encoding byte.
+///
+/// Encodings 0-6 are defined by the format; anything else means the segment
+/// was written by a newer or non-Prometheus implementation.
+pub fn is_known_encoding(enc: u8) -> bool {
+    matches!(
+        enc,
+        ENC_NONE
+            | ENC_XOR
+            | ENC_HISTOGRAM
+            | ENC_FLOAT_HISTOGRAM
+            | ENC_XOR2
+            | ENC_HISTOGRAM_ST
+            | ENC_FLOAT_HISTOGRAM_ST
+    )
+}
+
 /// Which histogram kind an encoding byte carries, if it is a histogram.
 pub fn encoding_histogram_kind(enc: u8) -> Option<HistogramKind> {
     match enc {
@@ -332,6 +349,9 @@ mod tests {
             Some(HistogramKind::Float)
         );
         assert_eq!(encoding_histogram_kind(ENC_XOR2), None);
+        assert!(is_known_encoding(ENC_NONE));
+        assert!(is_known_encoding(ENC_FLOAT_HISTOGRAM_ST));
+        assert!(!is_known_encoding(7));
     }
 
     #[test]

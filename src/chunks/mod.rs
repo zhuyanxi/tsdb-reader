@@ -14,6 +14,8 @@
 //! reference. Files must therefore be contiguous, which
 //! [`ChunkReader::open`] enforces.
 
+pub mod validation;
+
 mod segment;
 
 pub use segment::{ChunkSlice, SEGMENT_HEADER_SIZE};
@@ -67,6 +69,7 @@ impl ChunkReader {
             }
         }
         files.sort_by_key(|(seq, _)| *seq);
+        check_sequence(&files.iter().map(|(seq, _)| *seq).collect::<Vec<_>>())?;
 
         let mut segments = Vec::with_capacity(files.len());
         let mut bytes = 0u64;
@@ -140,6 +143,11 @@ impl ChunkReader {
         self.segments.len()
     }
 
+    /// Raw bytes of one segment, in reference order.
+    pub(crate) fn segment(&self, index: usize) -> Option<&[u8]> {
+        self.segments.get(index).map(|s| &**s)
+    }
+
     /// Byte length of one segment.
     pub fn segment_len(&self, index: usize) -> Option<usize> {
         self.segments.get(index).map(|s| s.len())
@@ -173,6 +181,32 @@ impl ChunkReader {
             encoded_len: bounds.body_len,
         })
     }
+}
+
+/// Validates the numeric segment file names.
+///
+/// Prometheus names the files `000001, 000002, ...` but stores the 0-based
+/// position in every chunk reference, so the run may start at 0 or 1 but must
+/// then be gap-free: a missing file would shift every reference after it onto
+/// the wrong segment, which is worse than failing to open the block.
+fn check_sequence(seqs: &[u64]) -> Result<()> {
+    let Some(&first) = seqs.first() else {
+        return Err(Error::format("no chunk segments found"));
+    };
+    if first > 1 {
+        return Err(Error::format(format!(
+            "chunk segments start at {first}, expected 0 or 1"
+        )));
+    }
+    for (i, seq) in seqs.iter().enumerate() {
+        let want = first + i as u64;
+        if *seq != want {
+            return Err(Error::format(format!(
+                "chunk segment numbering is not contiguous: expected {want}, found {seq}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "mmap", unix))]
@@ -348,6 +382,64 @@ mod tests {
         let first = segment_with(ENC_XOR, &[1]);
         let second = segment_with(ENC_XOR, &[2]);
         let (reader, dir) = reader_with_files("multi", &[first, second]);
+        assert_eq!(reader.segment_count(), 2);
+        assert_eq!(reader.chunk(FIRST).unwrap().data, &[1]);
+        assert_eq!(reader.chunk((1 << 32) | FIRST).unwrap().data, &[2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_gap_in_segment_numbering_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsdb-reader-chunks-gap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("000001"), segment_with(ENC_XOR, &[1])).unwrap();
+        std::fs::write(dir.join("000003"), segment_with(ENC_XOR, &[2])).unwrap();
+        let error = ChunkReader::open(&dir, false, false).unwrap_err();
+        assert!(
+            error.to_string().contains("not contiguous"),
+            "unexpected error: {error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn segments_must_start_at_zero_or_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsdb-reader-chunks-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("000005"), segment_with(ENC_XOR, &[1])).unwrap();
+        let error = ChunkReader::open(&dir, false, false).unwrap_err();
+        assert!(error.to_string().contains("start at 5"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zero_based_numbering_is_accepted() {
+        let dir = std::env::temp_dir().join(format!(
+            "tsdb-reader-chunks-zero-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("000000"), segment_with(ENC_XOR, &[1])).unwrap();
+        std::fs::write(dir.join("000001"), segment_with(ENC_XOR, &[2])).unwrap();
+        let reader = ChunkReader::open(&dir, true, false).unwrap();
         assert_eq!(reader.segment_count(), 2);
         assert_eq!(reader.chunk(FIRST).unwrap().data, &[1]);
         assert_eq!(reader.chunk((1 << 32) | FIRST).unwrap().data, &[2]);
