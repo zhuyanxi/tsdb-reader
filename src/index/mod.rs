@@ -199,6 +199,8 @@ impl IndexReader {
     ///
     /// Use this when `meta.json` carries no stats. It walks every record but
     /// never touches the symbol table, so it stays cheap on wide label sets.
+    /// Records are still bounds-checked: a corrupt section is reported instead
+    /// of being counted.
     pub fn scan_stats(&self) -> Result<IndexStats> {
         let mut pos = self.series_start() as usize;
         let mut stats = IndexStats {
@@ -206,74 +208,200 @@ impl IndexReader {
             end_series_offset: pos as u64,
             ..Default::default()
         };
+        let mut scratch = Vec::new();
         while pos < self.series_end {
             if self.mmap.get(pos).copied().unwrap_or(0) == 0 {
                 break;
             }
-            let start = pos;
-            let (payload_len, mut p) = varint::peek_uvarint(&self.mmap, pos)?;
-            let payload_end = p
-                .checked_add(payload_len as usize)
-                .ok_or_else(|| Error::format("series length overflow"))?;
-            if payload_end + 4 > self.series_end {
-                return Err(Error::format("series record exceeds series section"));
-            }
+            let head = self.series_bounds(pos)?;
+            let mut p = head.payload_start;
             let labels = varint::uvarint(&self.mmap, &mut p)?;
-            for _ in 0..labels {
-                varint::uvarint(&self.mmap, &mut p)?;
-                varint::uvarint(&self.mmap, &mut p)?;
-            }
-            let chunks = varint::uvarint(&self.mmap, &mut p)?;
-            if chunks > 0 {
-                varint::varint(&self.mmap, &mut p)?; // mint
-                varint::uvarint(&self.mmap, &mut p)?; // maxt - mint
-                varint::uvarint(&self.mmap, &mut p)?; // ref
-                for _ in 1..chunks {
-                    varint::uvarint(&self.mmap, &mut p)?;
-                    varint::uvarint(&self.mmap, &mut p)?;
-                    varint::varint(&self.mmap, &mut p)?;
-                }
-            }
-            if p > payload_end {
-                return Err(Error::format("series payload truncated"));
+            self.skip_labels(labels, &mut p, &head)?;
+            scratch.clear();
+            stats.chunks += self.read_chunk_metas(&mut p, &head, &mut scratch)?;
+            if p > head.payload_end {
+                return Err(Error::format(format!("series at {pos}: payload truncated")));
             }
             stats.series += 1;
-            stats.chunks += chunks;
-
-            let next = align_up(payload_end + 4, self.align());
-            pos = next;
-            stats.end_series_offset = next as u64;
-            if next <= start {
-                return Err(Error::format("series parser made no progress"));
-            }
+            stats.end_series_offset = head.next as u64;
+            pos = head.next;
         }
         Ok(stats)
     }
 
-    /// Parses one series record at `pos`, returning it and the next offset.
-    pub(crate) fn parse_series(&self, pos: usize) -> Result<(SeriesRef, usize)> {
+    /// Validates the record framing at `pos` and returns its payload bounds.
+    ///
+    /// Enforces everything that makes a record addressable and safe to parse:
+    /// the offset lies inside the series section, is aligned like the writer
+    /// requires, and the declared payload plus CRC fits before the next section.
+    fn series_bounds(&self, pos: usize) -> Result<SeriesHead> {
         let start = pos;
+        if start < self.series_start() as usize || start >= self.series_end {
+            return Err(Error::format(format!(
+                "series offset {start} outside the series section"
+            )));
+        }
+        if self.align() > 1 && start % SERIES_ALIGN != 0 {
+            return Err(Error::format(format!(
+                "series offset {start} is not {SERIES_ALIGN}-byte aligned"
+            )));
+        }
         let (payload_len, payload_start) = varint::peek_uvarint(&self.mmap, start)?;
-        let payload_len = payload_len as usize;
+        let payload_len = usize::try_from(payload_len)
+            .map_err(|_| Error::format("series length does not fit in usize"))?;
         let payload_end = payload_start
             .checked_add(payload_len)
             .ok_or_else(|| Error::format("series length overflow"))?;
-        if payload_end + 4 > self.series_end {
-            return Err(Error::format("series record exceeds series section"));
+        // payload + 4-byte CRC must stay inside the series section, not merely
+        // inside the file: otherwise a bad length silently reads symbols or
+        // postings as series data.
+        let crc_end = payload_end
+            .checked_add(4)
+            .ok_or_else(|| Error::format("series length overflow"))?;
+        if crc_end > self.series_end {
+            return Err(Error::format(format!(
+                "series at {start}: payload ends at {crc_end}, past the series section ({})",
+                self.series_end
+            )));
         }
+        let next = align_up(crc_end, self.align());
+        if next <= start {
+            return Err(Error::format("series parser made no progress"));
+        }
+        Ok(SeriesHead {
+            start,
+            payload_start,
+            payload_end,
+            next,
+        })
+    }
+
+    /// Skips `num_labels` symbol-reference pairs, checking they fit the payload.
+    fn skip_labels(&self, num_labels: u64, p: &mut usize, head: &SeriesHead) -> Result<()> {
+        // Every label pair takes at least two bytes, so this bounds the loop by
+        // the payload size instead of trusting an arbitrary count.
+        let room = head.payload_end.saturating_sub(*p) as u64;
+        if num_labels.saturating_mul(2) > room {
+            return Err(Error::format(format!(
+                "series at {}: {num_labels} labels do not fit in {room} bytes",
+                head.start
+            )));
+        }
+        for _ in 0..num_labels {
+            varint::uvarint(&self.mmap, p)?;
+            varint::uvarint(&self.mmap, p)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the chunk metadata of one series record.
+    ///
+    /// Validates the writer's invariants as it goes: chunk count fits the
+    /// payload, `max_time >= min_time`, chunk time ranges strictly increase,
+    /// and references are non-decreasing. Violations mean the record is
+    /// corrupt, so they are reported instead of being handed to a caller.
+    fn read_chunk_metas(
+        &self,
+        p: &mut usize,
+        head: &SeriesHead,
+        out: &mut Vec<ChunkMeta>,
+    ) -> Result<u64> {
+        let num_chunks = varint::uvarint(&self.mmap, p)?;
+        if num_chunks == 0 {
+            return Ok(0);
+        }
+        // The smallest possible chunk triple is three one-byte varints.
+        let room = head.payload_end.saturating_sub(*p) as u64;
+        if num_chunks.saturating_mul(3) > room {
+            return Err(Error::format(format!(
+                "series at {}: {num_chunks} chunks do not fit in {room} bytes",
+                head.start
+            )));
+        }
+
+        let mint = varint::varint(&self.mmap, p)?;
+        let maxt = mint
+            .checked_add(varint::uvarint(&self.mmap, p)? as i64)
+            .ok_or_else(|| Error::format("chunk maxt overflow"))?;
+        if maxt < mint {
+            return Err(Error::format(format!(
+                "series at {}: chunk max time {maxt} before min time {mint}",
+                head.start
+            )));
+        }
+        let reference = varint::uvarint(&self.mmap, p)?;
+        out.push(ChunkMeta {
+            reference,
+            min_time: mint,
+            max_time: maxt,
+        });
+
+        let mut prev_maxt = maxt;
+        let mut prev_ref = reference;
+        for _ in 1..num_chunks {
+            let mint = prev_maxt
+                .checked_add(varint::uvarint(&self.mmap, p)? as i64)
+                .ok_or_else(|| Error::format("chunk mint overflow"))?;
+            let maxt = mint
+                .checked_add(varint::uvarint(&self.mmap, p)? as i64)
+                .ok_or_else(|| Error::format("chunk maxt overflow"))?;
+            let delta = varint::varint(&self.mmap, p)?;
+            let reference = (prev_ref as i64)
+                .checked_add(delta)
+                .ok_or_else(|| Error::format("chunk ref overflow"))?
+                as u64;
+            if mint <= prev_maxt {
+                return Err(Error::format(format!(
+                    "series at {}: chunk starts at {mint}, previous chunk ends at {prev_maxt}",
+                    head.start
+                )));
+            }
+            if maxt < mint {
+                return Err(Error::format(format!(
+                    "series at {}: chunk max time {maxt} before min time {mint}",
+                    head.start
+                )));
+            }
+            if reference < prev_ref {
+                return Err(Error::format(format!(
+                    "series at {}: chunk reference {reference} precedes {prev_ref}",
+                    head.start
+                )));
+            }
+            prev_maxt = maxt;
+            prev_ref = reference;
+            out.push(ChunkMeta {
+                reference,
+                min_time: mint,
+                max_time: maxt,
+            });
+        }
+        Ok(num_chunks)
+    }
+
+    /// Parses one series record at `pos`, returning it and the next offset.
+    pub(crate) fn parse_series(&self, pos: usize) -> Result<(SeriesRef, usize)> {
+        let head = self.series_bounds(pos)?;
         if self.verify_crc {
-            let want = be32(&self.mmap, payload_end)?;
+            let want = be32(&self.mmap, head.payload_end)?;
             crate::checksum::verify(
                 true,
                 want,
-                &self.mmap[payload_start..payload_end],
+                &self.mmap[head.payload_start..head.payload_end],
                 "index series",
             )?;
         }
 
-        let mut p = payload_start;
+        let mut p = head.payload_start;
         let num_labels = varint::uvarint(&self.mmap, &mut p)?;
         let mut labels = Vec::with_capacity(num_labels.min(64) as usize);
+        let room = head.payload_end.saturating_sub(p) as u64;
+        if num_labels.saturating_mul(2) > room {
+            return Err(Error::format(format!(
+                "series at {}: {num_labels} labels do not fit in {room} bytes",
+                head.start
+            )));
+        }
         for _ in 0..num_labels {
             let name = varint::uvarint32(&self.mmap, &mut p)?;
             let value = varint::uvarint32(&self.mmap, &mut p)?;
@@ -283,62 +411,42 @@ impl IndexReader {
             ));
         }
 
-        let num_chunks = varint::uvarint(&self.mmap, &mut p)?;
-        let mut chunks = Vec::with_capacity(num_chunks.min(1024) as usize);
-        if num_chunks > 0 {
-            let mint = varint::varint(&self.mmap, &mut p)?;
-            let maxt = mint
-                .checked_add(varint::uvarint(&self.mmap, &mut p)? as i64)
-                .ok_or_else(|| Error::format("chunk maxt overflow"))?;
-            let reference = varint::uvarint(&self.mmap, &mut p)?;
-            let mut prev_maxt = maxt;
-            let mut prev_ref = reference as i64;
-            chunks.push(ChunkMeta {
-                reference,
-                min_time: mint,
-                max_time: maxt,
-            });
-            for _ in 1..num_chunks {
-                let mint = prev_maxt
-                    .checked_add(varint::uvarint(&self.mmap, &mut p)? as i64)
-                    .ok_or_else(|| Error::format("chunk mint overflow"))?;
-                let maxt = mint
-                    .checked_add(varint::uvarint(&self.mmap, &mut p)? as i64)
-                    .ok_or_else(|| Error::format("chunk maxt overflow"))?;
-                let delta = varint::varint(&self.mmap, &mut p)?;
-                let reference = prev_ref
-                    .checked_add(delta)
-                    .ok_or_else(|| Error::format("chunk ref overflow"))?
-                    as u64;
-                prev_maxt = maxt;
-                prev_ref = reference as i64;
-                chunks.push(ChunkMeta {
-                    reference,
-                    min_time: mint,
-                    max_time: maxt,
-                });
-            }
-        }
-        if p > payload_end {
-            return Err(Error::format("series payload truncated"));
+        let mut chunks = Vec::new();
+        self.read_chunk_metas(&mut p, &head, &mut chunks)?;
+        if p > head.payload_end {
+            return Err(Error::format(format!(
+                "series at {}: payload truncated",
+                head.start
+            )));
         }
 
-        let next = align_up(payload_end + 4, self.align());
         let id = if self.version == 1 {
-            start as u64
+            head.start as u64
         } else {
-            (start / SERIES_ALIGN) as u64
+            (head.start / SERIES_ALIGN) as u64
         };
         Ok((
             SeriesRef {
                 id,
-                offset: start as u64,
+                offset: head.start as u64,
                 labels,
                 chunks,
             },
-            next,
+            head.next,
         ))
     }
+}
+
+/// Framing of one series record: where its payload lives and what follows it.
+struct SeriesHead {
+    /// Byte offset of the record (also the base of the series reference).
+    start: usize,
+    /// First byte of the payload (labels + chunks).
+    payload_start: usize,
+    /// First byte after the payload (the CRC starts here).
+    payload_end: usize,
+    /// Byte offset of the next record.
+    next: usize,
 }
 
 #[inline]
@@ -353,6 +461,113 @@ pub(crate) fn align_up(v: usize, align: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encodes an unsigned LEB128 varint, the way Prometheus writes lengths
+    /// and references.
+    fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Encodes a zig-zag signed varint, used for timestamps and ref deltas.
+    fn put_varint(out: &mut Vec<u8>, v: i64) {
+        put_uvarint(out, ((v << 1) ^ (v >> 63)) as u64);
+    }
+
+    /// Builds a series payload: labels as (name,value) symbol refs plus chunks.
+    fn payload(labels: &[(u32, u32)], chunks: &[(i64, i64, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_uvarint(&mut out, labels.len() as u64);
+        for (n, v) in labels {
+            put_uvarint(&mut out, *n as u64);
+            put_uvarint(&mut out, *v as u64);
+        }
+        put_uvarint(&mut out, chunks.len() as u64);
+        if let Some(((mint, maxt, reference), rest)) = chunks.split_first() {
+            put_varint(&mut out, *mint);
+            put_uvarint(&mut out, (maxt - mint) as u64);
+            put_uvarint(&mut out, *reference);
+            let mut prev_maxt = *maxt;
+            let mut prev_ref = *reference as i64;
+            for (mint, maxt, reference) in rest {
+                put_uvarint(&mut out, (mint - prev_maxt) as u64);
+                put_uvarint(&mut out, (maxt - mint) as u64);
+                put_varint(&mut out, *reference as i64 - prev_ref);
+                prev_maxt = *maxt;
+                prev_ref = *reference as i64;
+            }
+        }
+        out
+    }
+
+    /// Assembles a minimal but valid v2 index around the given payloads.
+    ///
+    /// Layout: header, symbol table ("a", "b"), 16-byte aligned series
+    /// section, then the TOC. `label_indices` marks the end of the series
+    /// section so the boundary checks have something exact to compare against.
+    fn build_index(payloads: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xBAAA_D700u32.to_be_bytes());
+        out.push(2);
+
+        let symbols_off = out.len();
+        let mut sym = Vec::new();
+        for name in ["a", "b"] {
+            sym.push(name.len() as u8);
+            sym.extend_from_slice(name.as_bytes());
+        }
+        out.extend_from_slice(&((sym.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&sym);
+        let sym_crc = crc32c::crc32c(&out[symbols_off + 4..]);
+        out.extend_from_slice(&sym_crc.to_be_bytes());
+
+        while out.len() % SERIES_ALIGN != 0 {
+            out.push(0);
+        }
+        let series_off = out.len();
+        for body in payloads {
+            let mut len = Vec::new();
+            put_uvarint(&mut len, body.len() as u64);
+            out.extend_from_slice(&len);
+            out.extend_from_slice(body);
+            let crc = crc32c::crc32c(body);
+            out.extend_from_slice(&crc.to_be_bytes());
+            while out.len() % SERIES_ALIGN != 0 {
+                out.push(0);
+            }
+        }
+        let end_series = out.len();
+
+        let mut toc = Vec::new();
+        toc.extend_from_slice(&(symbols_off as u64).to_be_bytes());
+        toc.extend_from_slice(&(series_off as u64).to_be_bytes());
+        toc.extend_from_slice(&(end_series as u64).to_be_bytes());
+        toc.extend_from_slice(&0u64.to_be_bytes());
+        toc.extend_from_slice(&0u64.to_be_bytes());
+        toc.extend_from_slice(&0u64.to_be_bytes());
+        let toc_crc = crc32c::crc32c(&toc);
+        out.extend_from_slice(&toc);
+        out.extend_from_slice(&toc_crc.to_be_bytes());
+        out
+    }
+
+    fn reader(payloads: &[Vec<u8>]) -> IndexReader {
+        IndexReader::from_bytes(build_index(payloads), true).unwrap()
+    }
+
+    fn one_series(chunks: &[(i64, i64, u64)]) -> IndexReader {
+        reader(&[payload(&[(0, 1)], chunks)])
+    }
 
     #[test]
     fn alignment() {
@@ -372,5 +587,133 @@ mod tests {
     fn be_helpers_reject_short_buffers() {
         assert!(be32(&[0, 0], 0).is_err());
         assert!(toc::be64(&[0, 0, 0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn parses_a_well_formed_record() {
+        let idx = one_series(&[(100, 200, 8), (300, 400, 60)]);
+        let series: Vec<_> = idx.series(0).collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].labels.len(), 1);
+        assert_eq!(&*series[0].labels[0].0, "a");
+        assert_eq!(&*series[0].labels[0].1, "b");
+        assert_eq!(series[0].chunks.len(), 2);
+        assert_eq!(series[0].chunks[0].min_time, 100);
+        assert_eq!(series[0].chunks[1].max_time, 400);
+        assert_eq!(series[0].chunks[1].reference, 60);
+        assert_eq!(series[0].id, series[0].offset / SERIES_ALIGN as u64);
+        // The offsets reported are the same ones a resumed run would use.
+        assert_eq!(idx.series(0).position(), idx.series_start());
+        assert_eq!(idx.scan_stats().unwrap().series, 1);
+        assert_eq!(idx.scan_stats().unwrap().chunks, 2);
+    }
+
+    #[test]
+    fn unaligned_resume_offsets_are_rejected() {
+        let idx = one_series(&[(100, 200, 8)]);
+        let error = idx
+            .series(idx.series_start() + 1)
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("aligned"), "{error}");
+    }
+
+    #[test]
+    fn offsets_outside_the_section_are_rejected() {
+        let idx = one_series(&[(100, 200, 8)]);
+        let past = idx.series_end() + SERIES_ALIGN as u64;
+        assert!(
+            idx.series(past).next().is_none(),
+            "past the end yields nothing"
+        );
+        let before = idx.series_start() - SERIES_ALIGN as u64;
+        let error = idx.series(before).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("outside"), "{error}");
+    }
+
+    #[test]
+    fn payload_length_past_the_section_is_rejected() {
+        let mut bytes = build_index(&[payload(&[(0, 1)], &[(100, 200, 8)])]);
+        // Find the series section and inflate the first length varint.
+        let idx = IndexReader::from_bytes(bytes.clone(), false).unwrap();
+        let start = idx.series_start() as usize;
+        bytes[start] = 0xff;
+        bytes[start + 1] = 0x7f;
+        let idx = IndexReader::from_bytes(bytes, false).unwrap();
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("past the series section"),
+            "{error}"
+        );
+        // The fast path must agree instead of counting a bogus record.
+        assert!(idx.scan_stats().is_err());
+    }
+
+    #[test]
+    fn label_count_beyond_the_payload_is_rejected() {
+        let mut body = Vec::new();
+        put_uvarint(&mut body, 1_000_000); // absurd label count
+        let idx = reader(&[body]);
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("labels do not fit"), "{error}");
+    }
+
+    #[test]
+    fn chunk_count_beyond_the_payload_is_rejected() {
+        let mut body = Vec::new();
+        put_uvarint(&mut body, 0); // no labels
+        put_uvarint(&mut body, 100_000); // absurd chunk count
+        let idx = reader(&[body]);
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("chunks do not fit"), "{error}");
+    }
+
+    #[test]
+    fn chunk_max_time_before_min_time_is_rejected() {
+        // `maxt - mint` is read as an unsigned delta, so a value above i64::MAX
+        // turns negative and would move maxt before mint.
+        let mut body = Vec::new();
+        put_uvarint(&mut body, 0); // no labels
+        put_uvarint(&mut body, 1); // one chunk
+        put_varint(&mut body, 100);
+        put_uvarint(&mut body, u64::MAX); // (i64) -1
+        put_uvarint(&mut body, 8);
+        let idx = reader(&[body]);
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("before min time"), "{error}");
+    }
+
+    #[test]
+    fn non_increasing_chunk_times_are_rejected() {
+        let idx = one_series(&[(100, 200, 8), (200, 300, 60)]);
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("previous chunk ends"), "{error}");
+    }
+
+    #[test]
+    fn decreasing_chunk_references_are_rejected() {
+        let idx = one_series(&[(100, 200, 60), (300, 400, 8)]);
+        let error = idx.series(0).next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("precedes"), "{error}");
+    }
+
+    #[test]
+    fn scan_stats_matches_the_iterator() {
+        let idx = reader(&[
+            payload(&[(0, 1)], &[(100, 200, 8), (300, 400, 60)]),
+            payload(&[(0, 1), (1, 0)], &[(500, 600, 120)]),
+        ]);
+        let stats = idx.scan_stats().unwrap();
+        let mut series = 0;
+        let mut chunks = 0;
+        for s in idx.series(0) {
+            let s = s.unwrap();
+            series += 1;
+            chunks += s.chunks.len();
+        }
+        assert_eq!(stats.series, series);
+        assert_eq!(stats.chunks, chunks as u64);
+        assert!(stats.end_series_offset > stats.min_series_offset);
     }
 }
