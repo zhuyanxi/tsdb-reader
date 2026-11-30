@@ -603,6 +603,13 @@ impl IndexReader {
     /// this index version. Cost is proportional to the total number of
     /// references, so this is the expensive half of block validation.
     pub fn validate_postings(&self) -> Result<PostingsStats> {
+        let toc = self.toc();
+        if toc.postings_table == 0 && toc.label_indices_table == 0 {
+            // An index without a label space is unusual but not corrupt: the
+            // series section is still readable. Report zero stats so callers
+            // can tell "absent" from "broken".
+            return Ok(PostingsStats::default());
+        }
         let table = self.postings_table()?;
         let section = self.postings_range();
         let mut stats = PostingsStats {
@@ -618,7 +625,6 @@ impl IndexReader {
         let mut p = table.content.start;
         let count = be32(&self.mmap, p)?;
         p += 4;
-        let mut last: Option<u64> = None;
         for i in 0..count {
             let (name, value, offset) = table.read_entry(&self.mmap, &mut p)?;
             debug_assert!(p <= table.content.end);
@@ -657,7 +663,6 @@ impl IndexReader {
                         "postings list for {name}={value} references offset {max}, beyond the series section"
                     )));
                 }
-                last = Some(max);
             }
 
             // Every entry must point into the postings section.
@@ -667,7 +672,6 @@ impl IndexReader {
                 )));
             }
         }
-        let _ = last;
         Ok(stats)
     }
 }

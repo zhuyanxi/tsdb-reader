@@ -267,6 +267,13 @@ impl BlockReader {
     /// failure here is reported as a finding instead of aborting the whole
     /// validation.
     fn check_postings(&self, report: &mut ValidationReport) {
+        let toc = self.index().toc();
+        if toc.postings_table == 0 && toc.label_indices_table == 0 {
+            report.findings.push(Finding::warning(
+                "index has no postings offset table; label lookups are unavailable",
+            ));
+            return;
+        }
         match self.index().validate_postings() {
             Ok(stats) => report.postings = Some(stats),
             Err(e) => report

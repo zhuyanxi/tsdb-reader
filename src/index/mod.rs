@@ -518,14 +518,21 @@ mod tests {
     }
 
     /// Assembles a minimal but valid v2 index around the given payloads.
-    ///
-    /// Layout: header, symbol table ("a", "b"), 16-byte aligned series
-    /// section, then the TOC. `label_indices` marks the end of the series
-    /// section so the boundary checks have something exact to compare against.
     fn build_index(payloads: &[Vec<u8>]) -> Vec<u8> {
+        build_index_version(2, payloads)
+    }
+
+    /// Assembles a minimal index of the requested version.
+    ///
+    /// Layout: header, symbol table ("a", "b"), series section (16-byte aligned
+    /// on v2/v3, byte packed on v1), then the TOC. `label_indices` marks the end
+    /// of the series section so the boundary checks have something exact to
+    /// compare against.
+    fn build_index_version(version: u8, payloads: &[Vec<u8>]) -> Vec<u8> {
+        let align = if version == 1 { 1 } else { SERIES_ALIGN };
         let mut out = Vec::new();
         out.extend_from_slice(&0xBAAA_D700u32.to_be_bytes());
-        out.push(2);
+        out.push(version);
 
         let symbols_off = out.len();
         let mut sym = Vec::new();
@@ -539,7 +546,7 @@ mod tests {
         let sym_crc = crc32c::crc32c(&out[symbols_off + 4..]);
         out.extend_from_slice(&sym_crc.to_be_bytes());
 
-        while out.len() % SERIES_ALIGN != 0 {
+        while out.len() % align != 0 {
             out.push(0);
         }
         let series_off = out.len();
@@ -550,7 +557,7 @@ mod tests {
             out.extend_from_slice(body);
             let crc = crc32c::crc32c(body);
             out.extend_from_slice(&crc.to_be_bytes());
-            while out.len() % SERIES_ALIGN != 0 {
+            while out.len() % align != 0 {
                 out.push(0);
             }
         }
@@ -704,6 +711,58 @@ mod tests {
         let idx = one_series(&[(100, 200, 60), (300, 400, 8)]);
         let error = idx.series(0).next().unwrap().unwrap_err();
         assert!(error.to_string().contains("precedes"), "{error}");
+    }
+
+    #[test]
+    fn v1_indexes_are_byte_packed_and_reference_offsets() {
+        // v1 symbol references are byte offsets of the symbol entries, not
+        // indexes: the table starts at 5, so its payload (and the first symbol)
+        // is at 13 and the second follows the 1-byte length prefix of "a".
+        let idx = IndexReader::from_bytes(
+            build_index_version(
+                1,
+                &[
+                    payload(&[(13, 15)], &[(100, 200, 8)]),
+                    payload(&[(13, 15), (15, 13)], &[(300, 400, 60)]),
+                ],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(idx.version(), 1);
+        idx.validate_layout().expect("v1 layout");
+
+        let series: Vec<_> = idx.series(0).collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(series.len(), 2);
+        // v1 references are byte offsets, not offset/16.
+        assert_eq!(series[0].id, series[0].offset);
+        assert_eq!(series[1].id, series[1].offset);
+        assert_ne!(series[0].offset % SERIES_ALIGN as u64, 0);
+
+        // A reference from a postings list resolves the same way.
+        let resolved = idx.series_by_ref(series[1].offset).unwrap();
+        assert_eq!(resolved.labels.len(), 2);
+        assert_eq!(resolved.chunks[0].reference, 60);
+        // v2-style padded references must not resolve to a v1 record.
+        assert!(idx
+            .series_by_ref(series[1].offset * SERIES_ALIGN as u64)
+            .is_err());
+
+        assert_eq!(idx.scan_stats().unwrap().series, 2);
+        assert_eq!(idx.validate_postings().unwrap(), PostingsStats::default());
+    }
+
+    #[test]
+    fn an_index_without_a_label_space_is_not_corrupt() {
+        // The synthetic builder writes no postings sections at all.
+        let idx = one_series(&[(100, 200, 8)]);
+        let stats = idx.validate_postings().unwrap();
+        assert_eq!(stats, PostingsStats::default());
+        // Lookups are unavailable rather than silently empty.
+        assert!(idx.label_names().is_err());
+        assert!(idx.postings("a", "b").is_err());
+        // The series section is still readable.
+        assert_eq!(idx.series(0).count(), 1);
     }
 
     #[test]

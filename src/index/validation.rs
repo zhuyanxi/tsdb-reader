@@ -31,9 +31,21 @@ impl IndexReader {
             .checked_sub(super::toc::TOC_LEN)
             .ok_or_else(|| Error::format("index file too small"))?;
 
-        // Sections live in the file body, before the TOC trailer.
+        // Sections live in the file body, before the TOC trailer. A section
+        // may start exactly at the TOC when it is empty (a v1 index can leave
+        // `label_indices` unused this way); a table needs at least an empty
+        // content plus its CRC.
         for (name, off) in self.toc.offsets() {
-            if off != 0 && off as usize >= toc_end {
+            if off == 0 {
+                continue;
+            }
+            let is_table = name.ends_with("_table");
+            let limit = if is_table {
+                toc_end.saturating_sub(8)
+            } else {
+                toc_end
+            };
+            if off as usize > limit {
                 return Err(Error::format(format!(
                     "index {name} section offset {off} overlaps the TOC"
                 )));

@@ -23,10 +23,14 @@
 //!   (macOS). Mapped pages are counted once touched, so this is the resident
 //!   cost a migration actually pays.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tsdb_reader::{BlockReader, ReaderOptions, SampleValue, TimeRange};
+
+/// Series records are padded to this boundary; postings reference `offset / 16`.
+const SERIES_ALIGN: usize = 16;
 
 #[derive(serde::Deserialize)]
 struct ChunkFixture {
@@ -77,11 +81,24 @@ fn main() {
     let mut histograms = 0u64;
     let mut series_seen = 0u64;
     let mut chunk_mib = 0.0f64;
+    let mut findings = 0usize;
+    let mut postings_entries = 0u32;
     for i in 0..cfg.blocks {
         let block = BlockReader::open(&dir.join(format!("block-{i:03}")), ReaderOptions::default())
             .expect("open block");
         series_seen += block.scan_stats().expect("scan stats").series;
         chunk_mib += block.chunk_bytes() as f64 / (1024.0 * 1024.0);
+        if cfg.validate {
+            // Smoke check: a block we just wrote must validate with no findings.
+            let report = block.validate().expect("validate block");
+            findings += report.findings.len();
+            for finding in &report.findings {
+                eprintln!("  block {i}: {finding:?}");
+            }
+            if let Some(stats) = report.postings {
+                postings_entries += stats.entries;
+            }
+        }
         let mut iter = block.samples(TimeRange::all());
         while let Some(sample) = iter.next_sample().expect("read sample") {
             samples += 1;
@@ -99,7 +116,8 @@ fn main() {
             "{{\"blocks\":{},\"series\":{},\"samples\":{},\"floats\":{},\"histograms\":{},\
              \"seconds\":{secs:.3},\"samples_per_second\":{:.0},\"chunk_mib\":{chunk_mib:.2},\
              \"peak_rss_kb_before\":{rss_before},\"peak_rss_kb_after\":{rss_after},\
-             \"rss_delta_kb\":{},\"build_seconds\":{build_secs:.3}}}",
+             \"rss_delta_kb\":{},\"validate_findings\":{findings},\
+             \"postings_entries\":{postings_entries},\"build_seconds\":{build_secs:.3}}}",
             cfg.blocks,
             series_seen,
             samples,
@@ -115,6 +133,9 @@ fn main() {
         println!("elapsed          {secs:.2}s");
         println!("throughput       {:.0} samples/s", samples as f64 / secs);
         println!("chunk payload    {chunk_mib:.2} MiB");
+        if cfg.validate {
+            println!("validation       {findings} finding(s), {postings_entries} postings entries");
+        }
         println!("peak RSS before  {rss_before} KiB");
         println!("peak RSS after   {rss_after} KiB");
         println!(
@@ -175,6 +196,8 @@ struct Config {
     series: usize,
     /// Target size of distinct chunk payloads per block, in MiB.
     chunk_mib: usize,
+    /// Run `BlockReader::validate` on every block (on by default).
+    validate: bool,
     json: bool,
     keep: bool,
     help: bool,
@@ -186,6 +209,7 @@ impl Config {
             blocks: 1,
             series: 20_000,
             chunk_mib: 16,
+            validate: true,
             json: false,
             keep: false,
             help: false,
@@ -196,6 +220,7 @@ impl Config {
                 "--blocks" => cfg.blocks = parse(&mut args, "--blocks"),
                 "--series" => cfg.series = parse(&mut args, "--series"),
                 "--chunk-mib" => cfg.chunk_mib = parse(&mut args, "--chunk-mib"),
+                "--no-validate" => cfg.validate = false,
                 "--json" => cfg.json = true,
                 "--keep" => cfg.keep = true,
                 "--help" | "-h" => cfg.help = true,
@@ -217,6 +242,7 @@ impl Config {
             "  --blocks N       blocks to generate (default 1)",
             "  --series N       series per block (default 20000)",
             "  --chunk-mib N    distinct chunk payload per block, MiB (default 16)",
+            "  --no-validate    skip BlockReader::validate on each block",
             "  --json           emit one machine-readable line",
             "  --keep           keep the generated blocks",
             "",
@@ -298,6 +324,10 @@ fn write_block(
 
     let series_off = file.len();
     let mut series_bytes = 0usize;
+    // Label space: collect the series ids carrying each label pair, plus the
+    // all-series key, so the block is structurally complete and validate() can
+    // be exercised.
+    let mut postings: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
     for s in 0..cfg.series {
         let metric = format!("bench_metric_{:04}", s % 50);
         let job = format!("job-{}", s / 50);
@@ -330,6 +360,8 @@ fn write_block(
         put_uvarint(&mut body, (payload.max_time - payload.min_time) as u64);
         put_uvarint(&mut body, offset);
 
+        let record_off = file.len();
+        let reference = (record_off / SERIES_ALIGN) as u32;
         put_uvarint(&mut file, body.len() as u64);
         file.extend_from_slice(&body);
         file.extend_from_slice(&crc32c::crc32c(&body).to_be_bytes());
@@ -337,16 +369,62 @@ fn write_block(
             file.push(0);
         }
         series_bytes += body.len();
+
+        for (name, value) in labels {
+            postings
+                .entry((name.to_string(), value.to_string()))
+                .or_default()
+                .push(reference);
+        }
+        postings
+            .entry((String::new(), String::new()))
+            .or_default()
+            .push(reference);
     }
-    let end_series = file.len();
+    // Series section ends where the postings section starts, so the reader can
+    // derive the boundary from the TOC alone.
+    // Postings section: aligned lists, then the offset table.
+    let postings_off = file.len();
+    let mut table: Vec<(String, String, u64)> = Vec::with_capacity(postings.len());
+    for ((name, value), refs) in &postings {
+        while file.len() % 4 != 0 {
+            file.push(0);
+        }
+        let list_off = file.len() as u64;
+        let mut body = Vec::with_capacity(4 + refs.len() * 4);
+        body.extend_from_slice(&(refs.len() as u32).to_be_bytes());
+        for r in refs {
+            body.extend_from_slice(&r.to_be_bytes());
+        }
+        file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        file.extend_from_slice(&body);
+        file.extend_from_slice(&crc32c::crc32c(&body).to_be_bytes());
+        table.push((name.clone(), value.clone(), list_off));
+    }
+    let table_off = file.len();
+    let mut content = Vec::new();
+    content.extend_from_slice(&(table.len() as u32).to_be_bytes());
+    for (name, value, list_off) in &table {
+        put_uvarint(&mut content, 2);
+        put_uvarint(&mut content, name.len() as u64);
+        content.extend_from_slice(name.as_bytes());
+        put_uvarint(&mut content, value.len() as u64);
+        content.extend_from_slice(value.as_bytes());
+        put_uvarint(&mut content, *list_off);
+    }
+    let table_crc = crc32c::crc32c(&content);
+    file.extend_from_slice(&(content.len() as u32).to_be_bytes());
+    file.extend_from_slice(&content);
+    file.extend_from_slice(&table_crc.to_be_bytes());
 
     let mut toc = Vec::new();
     toc.extend_from_slice(&(symbols_off as u64).to_be_bytes());
     toc.extend_from_slice(&(series_off as u64).to_be_bytes());
-    toc.extend_from_slice(&(end_series as u64).to_be_bytes());
-    toc.extend_from_slice(&0u64.to_be_bytes());
-    toc.extend_from_slice(&0u64.to_be_bytes());
-    toc.extend_from_slice(&0u64.to_be_bytes());
+    // v2 stores label_indices and postings at the same offsets.
+    toc.extend_from_slice(&(postings_off as u64).to_be_bytes());
+    toc.extend_from_slice(&(table_off as u64).to_be_bytes());
+    toc.extend_from_slice(&(postings_off as u64).to_be_bytes());
+    toc.extend_from_slice(&(table_off as u64).to_be_bytes());
     let toc_crc = crc32c::crc32c(&toc);
     file.extend_from_slice(&toc);
     file.extend_from_slice(&toc_crc.to_be_bytes());

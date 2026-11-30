@@ -208,6 +208,31 @@ fn a_corrupt_postings_table_is_reported() {
 }
 
 #[test]
+fn a_block_without_a_label_space_only_warns() {
+    let dir = copy_block("nolabels");
+    // Zero the postings/label-index fields of the TOC and refresh its CRC: the
+    // series section stays valid, the label space is simply absent.
+    let path = dir.join("index");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let toc_off = bytes.len() - 52;
+    for field in [16usize, 24, 32, 40] {
+        bytes[toc_off + field..toc_off + field + 8].copy_from_slice(&0u64.to_be_bytes());
+    }
+    let crc = crc32c::crc32c(&bytes[toc_off..toc_off + 48]);
+    bytes[toc_off + 48..toc_off + 52].copy_from_slice(&crc.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let block = open(&dir);
+    let report = block.validate().unwrap();
+    assert!(report.is_ok(), "an absent label space is not corruption");
+    assert!(report.postings.is_none());
+    let joined = format!("{:?}", report.findings);
+    assert!(joined.contains("no postings offset table"), "{joined}");
+    assert_eq!(report.series, 42, "the series section must stay readable");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn segment_report_defaults_are_empty() {
     let report = SegmentReport::default();
     assert_eq!(report.segments, 0);
