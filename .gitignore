@@ -31,3 +31,5 @@ fuzz/coverage
 
 # Go fixture generator binary
 fixtures/gen/tsdbfixtures
+/.workbuddy
+Cargo.lock
