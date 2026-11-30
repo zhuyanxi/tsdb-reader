@@ -15,8 +15,10 @@
 //! | `symbols` | symbol table (v1 inline refs, v2/v3 offset groups) |
 //! | `series` | series records, chunk metadata, sequential iterator |
 //! | `postings` | postings lists, label names/values, sorted unions |
+//! | `label_index` | the [`LabelIndexReader`] trait over the label space |
 //! | `validation` | section boundary and layout checks |
 
+pub mod label_index;
 pub mod postings;
 mod series;
 mod symbols;
@@ -24,6 +26,7 @@ mod toc;
 
 pub mod validation;
 
+pub use label_index::LabelIndexReader;
 pub use postings::{Postings, PostingsStats};
 pub use series::{ChunkMeta, IndexStats, SeriesIter, SeriesRef};
 pub(crate) use symbols::Symbols;
