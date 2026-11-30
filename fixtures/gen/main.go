@@ -269,4 +269,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "block fixture: %v\n", err)
 		os.Exit(1)
 	}
+
+	if err := writeMatcherSemantics(root); err != nil {
+		fmt.Fprintf(os.Stderr, "matcher fixture: %v\n", err)
+		os.Exit(1)
+	}
 }

@@ -1,0 +1,319 @@
+{
+  "cases": [
+    {
+      "type": "=",
+      "value": "",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=",
+      "value": "",
+      "input": "x",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=",
+      "value": "abc",
+      "input": "abc",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=",
+      "value": "abc",
+      "input": "abcd",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=",
+      "value": "abc",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=",
+      "value": "abc",
+      "input": "ABC",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "!=",
+      "value": "abc",
+      "input": "abc",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "!=",
+      "value": "abc",
+      "input": "abcd",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "!=",
+      "value": "abc",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "a",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "b",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "ab",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "ba",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|b",
+      "input": "x",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": ".*",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": ".*",
+      "input": "x",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": ".*",
+      "input": "a\nb",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": ".+",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": ".+",
+      "input": "x",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a.*",
+      "input": "a",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a.*",
+      "input": "abc",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a.*",
+      "input": "ba",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a.*",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "host-0[0-9]",
+      "input": "host-01",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "host-0[0-9]",
+      "input": "host-0a",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "host-0[0-9]",
+      "input": "xhost-01",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "host-0[0-9]",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "(?i)ABC",
+      "input": "abc",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "(?i)ABC",
+      "input": "ABC",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "(?i)ABC",
+      "input": "x",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "^a$",
+      "input": "a",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "^a$",
+      "input": "ba",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "^a$",
+      "input": "",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|",
+      "input": "a",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a|",
+      "input": "b",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": "a|b",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": "a|b",
+      "input": "a",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": "a|b",
+      "input": "c",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": "a|b",
+      "input": "ab",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": ".+",
+      "input": "",
+      "matches": true,
+      "invalid": false
+    },
+    {
+      "type": "!~",
+      "value": ".+",
+      "input": "x",
+      "matches": false,
+      "invalid": false
+    },
+    {
+      "type": "=~",
+      "value": "a[",
+      "input": "",
+      "matches": false,
+      "invalid": true
+    },
+    {
+      "type": "!~",
+      "value": "(",
+      "input": "",
+      "matches": false,
+      "invalid": true
+    }
+  ]
+}

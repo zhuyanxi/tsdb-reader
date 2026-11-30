@@ -17,9 +17,11 @@
 //! | `postings` | postings lists, label names/values, sorted unions |
 //! | `postings_ops` | intersection, union and difference over postings |
 //! | `label_index` | the [`LabelIndexReader`] trait over the label space |
+//! | `matcher` | label matchers and the postings plan they compile to |
 //! | `validation` | section boundary and layout checks |
 
 pub mod label_index;
+pub mod matcher;
 pub mod postings;
 pub mod postings_ops;
 mod series;
@@ -29,6 +31,7 @@ mod toc;
 pub mod validation;
 
 pub use label_index::LabelIndexReader;
+pub use matcher::{LabelMatcher, MatchType};
 pub use postings::{MergedPostings, Postings, PostingsList, PostingsStats, VecPostings};
 pub use postings_ops::{
     difference, intersect, intersect_all, union_all, BoxPostings, Difference, Intersection, Union,

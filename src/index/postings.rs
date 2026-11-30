@@ -113,8 +113,8 @@ impl PostingsTable {
                     "postings table entry {i} has {key_count} keys, expected 2"
                 )));
             }
-            let name = read_string(buf, &mut p, content_end)?;
-            let value = read_string(buf, &mut p, content_end)?;
+            let name = read_str(buf, &mut p, content_end)?.to_string();
+            let value = read_str(buf, &mut p, content_end)?.to_string();
             let _list_offset = varint::uvarint(buf, &mut p)?;
 
             // The table is sorted; a violation means the section is unusable
@@ -215,7 +215,7 @@ impl PostingsTable {
             if entry_name != name {
                 break;
             }
-            out.push(value);
+            out.push(value.to_string());
         }
         Ok(out)
     }
@@ -234,7 +234,7 @@ impl PostingsTable {
         let mut p = self.content.start + samples[start].offset;
         while p < self.content.end {
             let (entry_name, entry_value, offset) = self.read_entry(buf, &mut p)?;
-            if entry_name != name || entry_value.as_str() > value {
+            if entry_name != name || entry_value > value {
                 return Ok(None);
             }
             if entry_value == value {
@@ -245,7 +245,9 @@ impl PostingsTable {
     }
 
     /// Reads one table entry, advancing `p` past it.
-    fn read_entry(&self, buf: &[u8], p: &mut usize) -> Result<(String, String, u64)> {
+    ///
+    /// Borrows from `buf` so a full-table scan allocates nothing per entry.
+    fn read_entry<'b>(&self, buf: &'b [u8], p: &mut usize) -> Result<(&'b str, &'b str, u64)> {
         if *p >= self.content.end {
             return Err(Error::format("postings table ended inside an entry"));
         }
@@ -255,14 +257,14 @@ impl PostingsTable {
                 "postings table entry has {keys} keys, expected 2"
             )));
         }
-        let name = read_string(buf, p, self.content.end)?;
-        let value = read_string(buf, p, self.content.end)?;
+        let name = read_str(buf, p, self.content.end)?;
+        let value = read_str(buf, p, self.content.end)?;
         let offset = varint::uvarint(buf, p)?;
         Ok((name, value, offset))
     }
 }
 
-fn read_string(buf: &[u8], p: &mut usize, end: usize) -> Result<String> {
+fn read_str<'b>(buf: &'b [u8], p: &mut usize, end: usize) -> Result<&'b str> {
     let len = varint::uvarint(buf, p)? as usize;
     let stop = p
         .checked_add(len)
@@ -271,8 +273,7 @@ fn read_string(buf: &[u8], p: &mut usize, end: usize) -> Result<String> {
         return Err(Error::format("string exceeds the postings table"));
     }
     let s = std::str::from_utf8(&buf[*p..stop])
-        .map_err(|e| Error::format(format!("invalid utf-8 in postings table: {e}")))?
-        .to_string();
+        .map_err(|e| Error::format(format!("invalid utf-8 in postings table: {e}")))?;
     *p = stop;
     Ok(s)
 }
@@ -733,6 +734,63 @@ impl IndexReader {
             pos: 0,
             remaining: count,
         })
+    }
+
+    /// Union of the postings of every value of `name` accepted by `predicate`.
+    ///
+    /// The label values are streamed from the offset table (borrowed, no
+    /// per-value allocation); only the offsets of the selected lists are kept.
+    /// This is the primitive a regex matcher needs, since it has to inspect
+    /// every value of one label.
+    pub fn postings_for_values<'a>(
+        &'a self,
+        name: &str,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<super::postings_ops::BoxPostings<'a>> {
+        let table = self.postings_table()?;
+        let Some(samples) = table.samples(name) else {
+            return Ok(Box::new(PostingsList::empty()));
+        };
+        let mut lists = Vec::new();
+        let mut p = table.content.start + samples[0].offset;
+        let buf = &*self.mmap;
+        while p < table.content.end {
+            let (entry_name, value, offset) = table.read_entry(buf, &mut p)?;
+            if entry_name != name {
+                break;
+            }
+            if predicate(value) {
+                lists.push(self.read_list(offset)?);
+            }
+        }
+        if lists.is_empty() {
+            return Ok(Box::new(PostingsList::empty()));
+        }
+        Ok(Box::new(MergedPostings::new(lists)))
+    }
+
+    /// Calls `f` for every value of `name`, in index order, without collecting
+    /// them.
+    ///
+    /// Returns the number of values visited. Useful for a query layer that wants
+    /// to inspect a label's cardinality without allocating the value strings.
+    pub fn for_each_label_value(&self, name: &str, mut f: impl FnMut(&str)) -> Result<usize> {
+        let table = self.postings_table()?;
+        let Some(samples) = table.samples(name) else {
+            return Ok(0);
+        };
+        let mut seen = 0usize;
+        let mut p = table.content.start + samples[0].offset;
+        let buf = &*self.mmap;
+        while p < table.content.end {
+            let (entry_name, value, _) = table.read_entry(buf, &mut p)?;
+            if entry_name != name {
+                break;
+            }
+            f(value);
+            seen += 1;
+        }
+        Ok(seen)
     }
 
     /// Validates the offset table and every postings list.

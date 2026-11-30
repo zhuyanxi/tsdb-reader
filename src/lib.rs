@@ -23,7 +23,9 @@ pub use chunks::ChunkReader;
 pub use chunks::ChunkSlice;
 pub use error::{Error, Result};
 pub use index::{
-    ChunkMeta, IndexReader, IndexStats, Postings, PostingsStats, SeriesIter, SeriesRef,
+    BoxPostings, ChunkMeta, Difference, IndexReader, IndexStats, Intersection, LabelIndexReader,
+    LabelMatcher, MatchType, MergedPostings, Postings, PostingsList, PostingsStats, SeriesIter,
+    SeriesRef, Union, VecPostings,
 };
 #[cfg(feature = "meta")]
 pub use meta::discover_blocks;

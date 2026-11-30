@@ -14,7 +14,7 @@ rust-version = "1.77"
 include = ["src/**", "tests/**", "benches/**", "README.md", "LICENSE", "LICENSE-APACHE", "NOTICE", "Cargo.toml"]
 
 [features]
-default = ["mmap", "crc", "meta"]
+default = ["mmap", "crc", "meta", "regex"]
 # File-backed memory mapping. Turn it off to build without `memmap2`; the
 # readers fall back to loading segments into memory. `IndexReader::from_bytes`
 # and `ChunkReader::from_segments` work with or without this feature.
@@ -26,11 +26,16 @@ crc = ["dep:crc32c"]
 # Turn it off to drop `serde_json` and pass a `BlockMeta` yourself through
 # `BlockReader::open_with_meta`.
 meta = ["dep:serde_json"]
+# Regular-expression label matchers (`=~`, `!~`). Turn it off to drop the
+# `regex` dependency; those match types then report `Error::Unsupported` while
+# the equality matchers keep working.
+regex = ["dep:regex"]
 
 [dependencies]
 memmap2 = { version = "0.9", optional = true }
 crc32c = { version = "0.6", optional = true }
 serde = { version = "1", features = ["derive"] }
+regex = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 thiserror = "2"
 
