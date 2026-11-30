@@ -1,9 +1,9 @@
 [package]
 name = "tsdb-reader"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-copy, read-only parser for Prometheus TSDB blocks: index v1-v3, all chunk encodings, tombstones"
+description = "Read-only, zero-copy Prometheus TSDB block reader: index v1-v3, all chunk encodings, integer histograms, postings lookups, tombstones"
 repository = "https://github.com/zhuyanxi/tsdb-reader"
 homepage = "https://github.com/zhuyanxi/tsdb-reader"
 documentation = "https://docs.rs/tsdb-reader"
@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["prometheus", "tsdb", "metrics", "parser", "time-series"]
 categories = ["database", "database-implementations", "encoding"]
 rust-version = "1.77"
-include = ["src/**", "tests/**", "README.md", "LICENSE", "LICENSE-APACHE", "NOTICE", "Cargo.toml"]
+include = ["src/**", "tests/**", "benches/**", "README.md", "LICENSE", "LICENSE-APACHE", "NOTICE", "Cargo.toml"]
 
 [features]
 default = ["mmap", "crc", "meta"]

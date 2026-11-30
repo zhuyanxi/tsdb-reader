@@ -18,6 +18,13 @@ bytes Prometheus wrote.
 3. **Reusability** — no DuckDB, Arrow or PromQL in here. Downstream crates can
    depend on this one without inheriting anything.
 
+## Install
+
+```toml
+[dependencies]
+tsdb-reader = "0.2"
+```
+
 ## What it supports
 
 | Area | Coverage |
