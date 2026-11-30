@@ -1,9 +1,9 @@
 [package]
 name = "tsdb-reader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
-description = "Read-only, zero-copy Prometheus TSDB block reader: index v1-v3, all chunk encodings, integer histograms, postings lookups, tombstones"
+description = "Read-only, zero-copy Prometheus TSDB block reader: index v1-v3, all chunk encodings, integer histograms, postings and label matchers, tombstones"
 repository = "https://github.com/zhuyanxi/tsdb-reader"
 homepage = "https://github.com/zhuyanxi/tsdb-reader"
 documentation = "https://docs.rs/tsdb-reader"

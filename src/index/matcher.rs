@@ -84,9 +84,6 @@ enum Compiled {
     Regex(Regex),
     #[cfg(feature = "regex")]
     NotRegex(Regex),
-    /// Regex matcher in a build without the `regex` feature.
-    #[cfg(not(feature = "regex"))]
-    Unsupported,
 }
 
 impl Compiled {
@@ -98,8 +95,6 @@ impl Compiled {
             Compiled::Regex(re) => re.is_match(value),
             #[cfg(feature = "regex")]
             Compiled::NotRegex(re) => !re.is_match(value),
-            #[cfg(not(feature = "regex"))]
-            Compiled::Unsupported => false,
         }
     }
 }

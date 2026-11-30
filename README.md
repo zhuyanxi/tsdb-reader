@@ -22,7 +22,7 @@ bytes Prometheus wrote.
 
 ```toml
 [dependencies]
-tsdb-reader = "0.2"
+tsdb-reader = "0.3"
 ```
 
 ## What it supports
@@ -33,6 +33,8 @@ tsdb-reader = "0.2"
 | Chunk encodings | XOR, XOR2, histogram, float histogram, and their `ST` variants |
 | Histograms | integer histograms with exact `u64`/`i64` counts, float histograms, custom buckets, counter-reset hints, stale markers |
 | Label lookups | label names/values, postings lists, sorted unions, the all-series key |
+| Matchers | `=`, `!=`, `=~`, `!~` with Prometheus' anchoring, dotall and missing-label semantics |
+| Set operations | postings intersection, union and difference, lazy and seek-aware |
 | Tombstones | v1, closed intervals, merged on load, applied by the sample iterator |
 | Validation | TOC/section bounds, series framing invariants, segment numbering, metadata cross-checks |
 | Layout | Prometheus data directory or a single block directory |
@@ -40,10 +42,13 @@ tsdb-reader = "0.2"
 ## What it does **not** support
 
 - `chunks_head/` and the WAL — only persisted blocks.
-- A matcher/query engine: label lookups and postings lists are provided, but
-  you combine them yourself (intersections, regexes and `offset` are caller
-  code). Sequential export does not need them either — series are visited in
-  lexicographic label order without touching the label index.
+- A query engine: matchers compile to postings plans, but there is no PromQL
+  parser, no expression evaluation and no `offset` handling — that belongs to a
+  query layer. Sequential export does not need any of it either: series are
+  visited in lexicographic label order without touching the label index.
+- Multi-block access: one reader is one immutable block. Selecting blocks,
+  merging equal label sets across blocks and resolving overlapping ranges is a
+  higher layer (`tsdb-blockset` in the design), deliberately not in this crate.
 - Writing blocks.
 - `no_std` or `wasm32-unknown-unknown`: the crate maps files with `memmap2` and
   relies on `std::fs`.
@@ -53,12 +58,15 @@ tsdb-reader = "0.2"
 | Module | Responsibility | Not responsible for |
 |--------|----------------|---------------------|
 | `meta` | `meta.json` parsing and block discovery | query execution |
-| `index` | TOC, symbols, series records, postings and label lookups, exact counts | chunk decoding |
+| `index` | TOC, symbols, series records, exact counts | chunk decoding |
+| `index::postings` / `postings_ops` / `matcher` | postings lists, set operations, matcher plans | PromQL |
 | `chunks` | segment files, record framing, CRC32C | sample decoding |
+| `chunks::range` | chunk selection by time range | sample filtering |
 | `chunkenc` | XOR/XOR2/histogram decoders, decode limits | block deletion semantics |
 | `tombstones` | deletion intervals and lookups | sample iteration |
 | `block` | wiring index + chunks + tombstones together | PromQL |
 | `sample_iter` | cross-chunk iteration, range and tombstone filtering | DuckDB writes |
+| `time_range` | half-open ranges shared by the index and chunk layers | PromQL windows |
 | `validation` | cross-file consistency checks | payload decoding |
 | `storage` | mmap / owned-buffer abstraction | business logic |
 
@@ -191,6 +199,53 @@ let all = index.all_postings()?.collect_refs()?.len();
 framing, CRCs and strictly increasing references; `BlockReader::validate`
 runs it as part of its report.
 
+## Query building blocks
+
+A query layer compiles its matchers into a `LabelMatcher` list, gets one lazy
+postings source, and iterates the selected series — no intermediate set is
+materialised:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "meta")]
+# {
+use tsdb_reader::{
+    BlockReader, LabelMatcher, Postings, ReaderOptions, TimeRange,
+};
+
+let block = BlockReader::open(
+    "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
+    ReaderOptions::default(),
+)?;
+
+// {job="api", instance=~"host-0[0-2]", shard!="canary"}
+let matchers = [
+    LabelMatcher::equal("job", "api"),
+    LabelMatcher::regex("instance", "host-0[0-2]"),
+    LabelMatcher::not_equal("shard", "canary"),
+];
+
+let mut postings = block.index().postings_for_matchers(&matchers)?;
+while let Some(reference) = postings.next()? {
+    let series = block.index().series_by_ref(reference)?;
+    // Only the chunks that can hold samples for this window are decoded.
+    let mut iter = block.samples(TimeRange::new(1_700_000_000_000, 1_700_003_600_000));
+    let _ = (&series, &mut iter);
+}
+# }
+# Ok(())
+# }
+```
+
+Details that are easy to get wrong, and are covered by the differential tests:
+`=~`/`!~` are fully anchored with the dotall flag (Prometheus' `^(?s:expr)$`),
+and a missing label is the empty string, so `{foo=""}` selects series without
+`foo`. `SeriesRef::chunks_in_range` narrows a series to the chunks overlapping a
+window; per-sample filtering still happens in `SampleIterator`.
+
+The regex engine lives behind the `regex` feature. Without it the equality
+matchers keep working and `=~`/`!~` report `Error::Unsupported`.
+
 ## Bounded decoding
 
 Every count a chunk declares (samples, spans, buckets, custom bounds) comes
@@ -237,14 +292,15 @@ exposed as `IndexReader::version`.
 
 ## Cargo features
 
-All three are enabled by default. `default-features = false` leaves only
-`serde` and `thiserror`, which the type definitions need.
+All four are enabled by default. `default-features = false` leaves only `serde`
+and `thiserror`, which the type definitions need.
 
 | Feature | Default | Pulls in | Turn it off to |
 |---------|---------|----------|----------------|
 | `mmap` | on | `memmap2` | drop the memory-mapping dependency and read segments into owned buffers |
 | `crc` | on | `crc32c` | skip checksum verification entirely and drop the CRC dependency |
 | `meta` | on | `serde_json` | drop JSON parsing and supply `BlockMeta` from your own store |
+| `regex` | on | `regex` | drop the regex engine; `=~`/`!~` then report `Error::Unsupported` |
 
 The features are independent: any combination compiles and is tested in CI.
 
@@ -261,6 +317,9 @@ What changes without them:
 - **`meta` off** — `read_meta`, `discover_blocks` and `BlockReader::open` are
   not compiled. Use `BlockReader::open_with_meta(path, meta, opts)` or
   `BlockReader::open_info(info, opts)` instead.
+- **`regex` off** — the `regex` crate is not linked. `LabelMatcher::matches`
+  and `postings_for_matchers` return `Error::Unsupported` for `=~`/`!~`;
+  equality matchers are unaffected.
 
 ## Discover and open
 
@@ -291,12 +350,15 @@ for info in &blocks {
 
 ## Threading model
 
-`ChunkReader` is `Send + Sync`: chunk segments can be decoded from several
-threads at once (`BlockReader::chunk_reader()` or `into_parts()`).
-`IndexReader` and therefore `BlockReader` are `Send` but **not `Sync`** — the
-symbol cache is a `RefCell`, so index traversal must stay on one thread. A
-worker that needs its own iterator gets one from `into_parts()` and
-`SampleIterator::new`.
+`BlockReader` (and `IndexReader`, `ChunkReader`, `Tombstones`) are
+`Send + Sync`: one reader can be shared by many query threads. All mutable state
+belongs to the iterators — each `SeriesIter` owns its cursor and its own symbol
+cache, and each `SampleIterator` owns its decode buffer — so iterators are
+`Send` and can migrate between threads but are not shared.
+
+The only shared lazily-initialised state is the sampled postings offset table,
+which is built once through a `OnceLock` and read-only afterwards. Symbol
+lookups therefore never touch a lock: an iterator's cache is private to it.
 
 ## Verification
 

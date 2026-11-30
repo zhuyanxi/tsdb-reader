@@ -8,6 +8,7 @@ hand-written expectations.
 |--------|----------|-------------|
 | `tests/data/hist_exactness.json` | `chunkenc` encoders | `tests/hist_exactness.rs` |
 | `tests/data/diff/` (block + `reference.json`) | `tsdb/chunks`, `tsdb/index`, `tsdb/tombstones` writers and readers | `tests/differential.rs` |
+| `tests/data/matcher_semantics.json` | `labels.Matcher` | `tests/matcher_semantics.rs` |
 
 ## Regenerate
 
@@ -48,6 +49,14 @@ floats, exact `uint64`/`int64` for integer histograms) and deletion interval.
 `meta.json` stats are rewritten from what actually landed in the block, because
 the writer may cut or reject samples (a stale marker only accepts stale
 follow-ups, for example).
+
+`matcher_semantics.json`
+
+For 15 (operator, value) pairs and a handful of inputs each, the verdict of
+Prometheus' `labels.Matcher`. It pins the two details that are easy to get
+wrong: `=~`/`!~` compile as `^(?s:expr)$` (anchored *and* dotall), and a missing
+label is the empty string. Invalid expressions are included so both sides must
+reject them.
 
 ## Notes
 
