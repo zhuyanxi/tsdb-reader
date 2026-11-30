@@ -312,6 +312,18 @@ pub trait Postings {
     }
 }
 
+/// A boxed source behaves like the source it wraps, so plans can be nested:
+/// `Box<dyn Postings>` is itself a `Postings`.
+impl Postings for Box<dyn Postings + '_> {
+    fn next(&mut self) -> Result<Option<u64>> {
+        (**self).next()
+    }
+
+    fn seek(&mut self, target: u64) -> Result<Option<u64>> {
+        (**self).seek(target)
+    }
+}
+
 /// Cursor over one postings list, borrowed from the index file.
 #[derive(Debug, Clone)]
 struct List<'a> {
@@ -472,6 +484,65 @@ impl Postings for MergedPostings<'_> {
             }
         }
         Ok(self.advance())
+    }
+}
+
+/// An in-memory postings list: sorted references held in a `Vec`.
+///
+/// Useful to combine literal sets with index-backed lists (tests, cached
+/// results, a plan that starts from a known set) without going through the
+/// postings section.
+#[derive(Debug, Clone, Default)]
+pub struct VecPostings {
+    refs: Vec<u64>,
+    pos: usize,
+}
+
+impl VecPostings {
+    /// Wraps a vector of references.
+    ///
+    /// The references are sorted and deduplicated so the `Postings` contract
+    /// (ascending, no duplicates) holds for any input.
+    pub fn new(mut refs: Vec<u64>) -> Self {
+        refs.sort_unstable();
+        refs.dedup();
+        Self { refs, pos: 0 }
+    }
+
+    /// References left to yield.
+    pub fn len(&self) -> u64 {
+        (self.refs.len() - self.pos) as u64
+    }
+
+    /// True when nothing is left.
+    pub fn is_empty(&self) -> bool {
+        self.pos >= self.refs.len()
+    }
+
+    fn seek_index(&mut self, target: u64) -> Option<u64> {
+        let window = &self.refs[self.pos..];
+        let skip = window.partition_point(|r| *r < target);
+        self.pos += skip;
+        let v = self.refs.get(self.pos).copied();
+        if v.is_some() {
+            self.pos += 1;
+        }
+        v
+    }
+}
+
+impl Postings for VecPostings {
+    fn next(&mut self) -> Result<Option<u64>> {
+        if self.pos >= self.refs.len() {
+            return Ok(None);
+        }
+        let v = self.refs[self.pos];
+        self.pos += 1;
+        Ok(Some(v))
+    }
+
+    fn seek(&mut self, target: u64) -> Result<Option<u64>> {
+        Ok(self.seek_index(target))
     }
 }
 
