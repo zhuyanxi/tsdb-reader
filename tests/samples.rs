@@ -168,6 +168,40 @@ fn a_sub_range_selects_exactly_the_samples_inside_it() {
 }
 
 #[test]
+fn a_range_only_decodes_the_chunks_it_touches() {
+    let block = block();
+    // The fixture clusters its samples at the start and end of the block, so a
+    // window right after the first timestamp sees only the first chunks.
+    let range = TimeRange::new(1_700_000_000_000, 1_700_000_020_000);
+
+    // Expected: number of chunks of every series that overlap the range.
+    let expected: u64 = block
+        .series(0)
+        .map(|s| {
+            let s = s.unwrap();
+            s.chunks_in_range(range).count() as u64
+        })
+        .sum();
+
+    let mut iter = block.samples(range);
+    let mut seen = 0u64;
+    while iter.next_sample().unwrap().is_some() {
+        seen += 1;
+    }
+    assert!(seen > 0);
+    assert_eq!(
+        iter.chunks_decoded(),
+        expected,
+        "only chunks overlapping the range may be decoded"
+    );
+    let total: usize = block.series(0).map(|s| s.unwrap().chunks.len()).sum();
+    assert!(
+        expected < total as u64,
+        "the range must narrow the chunk set"
+    );
+}
+
+#[test]
 fn an_empty_range_decodes_nothing() {
     let block = block();
     let mut iter = block.samples(TimeRange::new(5, 5));

@@ -11,6 +11,7 @@ pub mod index;
 pub mod meta;
 pub mod sample_iter;
 mod storage;
+pub mod time_range;
 pub mod tombstones;
 pub mod validation;
 pub mod varint;
@@ -30,6 +31,7 @@ pub use index::{
 #[cfg(feature = "meta")]
 pub use meta::discover_blocks;
 pub use meta::{BlockInfo, BlockMeta, BlockStats};
-pub use sample_iter::{Sample, SampleIterOptions, SampleIterator, SampleValue, TimeRange};
+pub use sample_iter::{Sample, SampleIterOptions, SampleIterator, SampleValue};
+pub use time_range::TimeRange;
 pub use tombstones::Tombstones;
 pub use validation::{Finding, Severity, ValidationReport};

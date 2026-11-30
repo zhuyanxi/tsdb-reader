@@ -8,16 +8,20 @@
 //! trailing CRC. The CRC covers the encoding byte followed by the body, i.e.
 //! `crc32c(encoding || data)`.
 //!
+//! Time-range selection of a series' chunks lives in [`range`].
+//!
 //! A chunk reference is `(segment << 32) | offset`. The segment half is a
 //! **0-based position** in the segment file list, not the numeric file name:
 //! Prometheus names the first file `000001` but writes `0` into every
 //! reference. Files must therefore be contiguous, which
 //! [`ChunkReader::open`] enforces.
 
+pub mod range;
 pub mod validation;
 
 mod segment;
 
+pub use range::{chunk_index_range, chunks_in_range};
 pub use segment::{ChunkSlice, SEGMENT_HEADER_SIZE};
 
 use std::path::Path;

@@ -33,56 +33,8 @@ use crate::chunkenc::{
 use crate::chunks::ChunkReader;
 use crate::error::{Error, Result};
 use crate::index::{IndexReader, SeriesRef};
+pub use crate::time_range::TimeRange;
 use crate::tombstones::{self, Tombstones};
-
-/// Half-open time range `[start, end)`, in milliseconds since the Unix epoch.
-///
-/// Prometheus block bounds are half-open too (`maxTime` is exclusive), while
-/// chunk metadata and tombstones use closed intervals; [`Self::overlaps_chunk`]
-/// does the translation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeRange {
-    /// Inclusive lower bound.
-    pub start: i64,
-    /// Exclusive upper bound.
-    pub end: i64,
-}
-
-impl TimeRange {
-    /// Builds a range. An empty range (`end <= start`) yields no samples.
-    pub const fn new(start: i64, end: i64) -> Self {
-        Self { start, end }
-    }
-
-    /// Everything.
-    pub const fn all() -> Self {
-        Self {
-            start: i64::MIN,
-            end: i64::MAX,
-        }
-    }
-
-    /// True when the range selects nothing.
-    pub const fn is_empty(&self) -> bool {
-        self.end <= self.start
-    }
-
-    /// True when `ts` is inside the range.
-    pub const fn contains(&self, ts: i64) -> bool {
-        ts >= self.start && ts < self.end
-    }
-
-    /// True when the closed interval `[mint, maxt]` intersects the range.
-    pub const fn overlaps_chunk(&self, mint: i64, maxt: i64) -> bool {
-        maxt >= self.start && mint < self.end
-    }
-}
-
-impl Default for TimeRange {
-    fn default() -> Self {
-        Self::all()
-    }
-}
 
 /// Knobs for [`SampleIterator`].
 #[derive(Debug, Clone)]
@@ -152,6 +104,8 @@ pub struct SampleIterator<'a> {
     series_iter: crate::index::SeriesIter<'a>,
     series: Option<SeriesRef>,
     chunk_idx: usize,
+    /// One past the last chunk of the current series that overlaps the range.
+    chunk_end: usize,
     /// Tombstone intervals of the current series; empty is the common case.
     deleted: Vec<(i64, i64)>,
     series_key: String,
@@ -183,6 +137,7 @@ impl<'a> SampleIterator<'a> {
             series_iter: index.series(0),
             series: None,
             chunk_idx: 0,
+            chunk_end: 0,
             deleted: Vec::new(),
             series_key: String::new(),
             pending: Pending::default(),
@@ -343,13 +298,10 @@ impl<'a> SampleIterator<'a> {
                 return Ok(false);
             };
             let series = next?;
-            // Series entirely outside the range are skipped without touching
-            // their chunks.
-            let intersects = match (series.min_time(), series.max_time()) {
-                (Some(mint), Some(maxt)) => self.opts.range.overlaps_chunk(mint, maxt),
-                _ => false,
-            };
-            if !intersects {
+            // Binary search the series' chunks for the range: series outside it
+            // are skipped without touching a single chunk.
+            let bounds = crate::chunks::range::chunk_index_range(&series.chunks, self.opts.range);
+            if bounds.is_empty() {
                 continue;
             }
             self.series_key = series_key(&series);
@@ -359,7 +311,8 @@ impl<'a> SampleIterator<'a> {
                     .extend_from_slice(self.tombstones.intervals(series.id));
             }
             self.series = Some(series);
-            self.chunk_idx = 0;
+            self.chunk_idx = bounds.start;
+            self.chunk_end = bounds.end;
             self.last_ts = None;
             return Ok(true);
         }
