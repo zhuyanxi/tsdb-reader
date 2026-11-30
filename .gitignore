@@ -33,3 +33,4 @@ fuzz/coverage
 fixtures/gen/tsdbfixtures
 /.workbuddy
 Cargo.lock
+.env
