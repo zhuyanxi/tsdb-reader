@@ -1882,5 +1882,68 @@
       "float_hists": [],
       "tombstones": []
     }
-  ]
+  ],
+  "index": {
+    "names": [
+      "__name__",
+      "job"
+    ],
+    "values": {
+      "__name__": [
+        "diff_float_a",
+        "diff_float_b",
+        "diff_hist_float",
+        "diff_hist_int"
+      ],
+      "job": [
+        "diff"
+      ]
+    },
+    "postings": [
+      {
+        "name": "__name__",
+        "value": "diff_float_a",
+        "refs": [
+          6
+        ]
+      },
+      {
+        "name": "__name__",
+        "value": "diff_float_b",
+        "refs": [
+          8
+        ]
+      },
+      {
+        "name": "__name__",
+        "value": "diff_hist_float",
+        "refs": [
+          10
+        ]
+      },
+      {
+        "name": "__name__",
+        "value": "diff_hist_int",
+        "refs": [
+          12
+        ]
+      },
+      {
+        "name": "job",
+        "value": "diff",
+        "refs": [
+          6,
+          8,
+          10,
+          12
+        ]
+      }
+    ],
+    "all_postings": [
+      6,
+      8,
+      10,
+      12
+    ]
+  }
 }

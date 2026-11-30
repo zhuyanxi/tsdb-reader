@@ -22,7 +22,9 @@ pub use chunkenc::{
 pub use chunks::ChunkReader;
 pub use chunks::ChunkSlice;
 pub use error::{Error, Result};
-pub use index::{ChunkMeta, IndexReader, IndexStats, SeriesIter, SeriesRef};
+pub use index::{
+    ChunkMeta, IndexReader, IndexStats, Postings, PostingsStats, SeriesIter, SeriesRef,
+};
 #[cfg(feature = "meta")]
 pub use meta::discover_blocks;
 pub use meta::{BlockInfo, BlockMeta, BlockStats};

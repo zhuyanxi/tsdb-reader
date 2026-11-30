@@ -45,6 +45,22 @@ type refBlock struct {
 	NumFloats uint64      `json:"num_float_samples"`
 	NumHists  uint64      `json:"num_histogram_samples"`
 	Series    []refSeries `json:"series"`
+	Index     refIndex    `json:"index"`
+}
+
+// refIndex is the label-space view of the same block, read through Prometheus'
+// postings API.
+type refIndex struct {
+	Names    []string          `json:"names"`
+	Values   map[string][]string `json:"values"`
+	Postings []refPostings     `json:"postings"`
+	All      []uint64          `json:"all_postings"`
+}
+
+type refPostings struct {
+	Name  string   `json:"name"`
+	Value string   `json:"value"`
+	Refs  []uint64 `json:"refs"`
 }
 
 type refSeries struct {
@@ -422,6 +438,62 @@ func seriesIDs(ctx context.Context, blockDir string) (map[string]storage.SeriesR
 	return out, p.Err()
 }
 
+// dumpIndex reads the label space back through the public postings API.
+func dumpIndex(ctx context.Context, ir *index.Reader, out *refBlock) error {
+	names, err := ir.LabelNames(ctx)
+	if err != nil {
+		return fmt.Errorf("label names: %w", err)
+	}
+	out.Index.Names = names
+	for _, name := range names {
+		values, err := ir.LabelValues(ctx, name, nil)
+		if err != nil {
+			return fmt.Errorf("label values %q: %w", name, err)
+		}
+		if values == nil {
+			values = []string{}
+		}
+		// Prometheus returns label values that alias the mmap'd index file, and
+		// the reader is closed before the dump is marshalled, so copy them.
+		for i, v := range values {
+			values[i] = strings.Clone(v)
+		}
+		out.Index.Values[name] = values
+		for _, value := range values {
+			refs, err := collectPostings(ctx, ir, name, value)
+			if err != nil {
+				return err
+			}
+			out.Index.Postings = append(out.Index.Postings, refPostings{
+				Name:  name,
+				Value: value,
+				Refs:  refs,
+			})
+		}
+	}
+	all, err := collectPostings(ctx, ir, "", "")
+	if err != nil {
+		return err
+	}
+	out.Index.All = all
+	return nil
+}
+
+func collectPostings(ctx context.Context, ir *index.Reader, name, value string) ([]uint64, error) {
+	p, err := ir.Postings(ctx, name, value)
+	if err != nil {
+		return nil, fmt.Errorf("postings %q=%q: %w", name, value, err)
+	}
+	refs := []uint64{}
+	for p.Next() {
+		refs = append(refs, uint64(p.At()))
+	}
+	if err := p.Err(); err != nil {
+		return nil, fmt.Errorf("iterate postings %q=%q: %w", name, value, err)
+	}
+	return refs, nil
+}
+
 func writeTombstones(blockDir string, ids map[string]storage.SeriesRef) error {
 	key := refKey(labels.FromStrings("__name__", "diff_float_a", "job", "diff"))
 	ref, ok := ids[key]
@@ -477,7 +549,16 @@ func dumpBlock(ctx context.Context, blockDir string) (*refBlock, error) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, fmt.Errorf("parse meta.json: %w", err)
 	}
-	out := &refBlock{ULID: meta.ULID, MinTime: meta.MinTime, MaxTime: meta.MaxTime}
+	out := &refBlock{
+		ULID:    meta.ULID,
+		MinTime: meta.MinTime,
+		MaxTime: meta.MaxTime,
+		Index: refIndex{
+			Values:   map[string][]string{},
+			Postings: []refPostings{},
+			All:      []uint64{},
+		},
+	}
 
 	ir, err := index.NewFileReader(filepath.Join(blockDir, "index"), index.DecodePostingsRaw)
 	if err != nil {
@@ -603,5 +684,11 @@ func dumpBlock(ctx context.Context, blockDir string) (*refBlock, error) {
 		out.NumChunks += uint64(len(chks))
 		out.Series = append(out.Series, entry)
 	}
-	return out, p.Err()
+	if err := p.Err(); err != nil {
+		return nil, err
+	}
+	if err := dumpIndex(ctx, ir, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -14,6 +14,17 @@ fuzz_target!(|data: &[u8]| {
     };
     let _ = reader.validate_layout();
     let _ = reader.scan_stats();
+    let _ = reader.validate_postings();
+    for name in reader.label_names().unwrap_or_default().iter().take(4) {
+        for value in reader.label_values(name).unwrap_or_default().iter().take(4) {
+            if let Ok(mut p) = reader.postings(name, value) {
+                let _ = p.by_ref().take(16).count();
+            }
+        }
+    }
+    if let Ok(mut all) = reader.all_postings() {
+        let _ = all.by_ref().take(16).count();
+    }
     let mut seen = 0usize;
     for series in reader.series(0) {
         match series {

@@ -58,6 +58,9 @@ fn the_vendored_block_validates_cleanly() {
     assert_eq!(report.chunks, 100);
     assert_eq!(report.segments.segments, 1);
     assert_eq!(report.segments.records, 100);
+    let postings = report.postings.expect("the block has a postings section");
+    assert_eq!(postings.label_names, 4);
+    assert_eq!(postings.entries, 54);
     // A clean block must also pass the strict interpretation.
     report.into_result().unwrap();
 }
@@ -175,6 +178,32 @@ fn a_tombstone_interval_with_inverted_bounds_is_an_error() {
     assert!(!report.is_ok());
     let joined = format!("{:?}", report.findings);
     assert!(joined.contains("maxTime before minTime"), "{joined}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_corrupt_postings_table_is_reported() {
+    let dir = copy_block("postings");
+    // The table starts at toc.postings_table; flip a byte inside its content so
+    // the stored CRC no longer matches.
+    let path = dir.join("index");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let toc_start = bytes.len() - 52;
+    let table_off =
+        u64::from_be_bytes(bytes[toc_start + 40..toc_start + 48].try_into().unwrap()) as usize;
+    bytes[table_off + 16] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let block = open(&dir);
+    let report = block.validate().unwrap();
+    assert!(!report.is_ok(), "a broken label space must not validate");
+    let joined = format!("{:?}", report.findings);
+    assert!(joined.contains("postings"), "{joined}");
+    assert!(report.postings.is_none());
+
+    // Lookups fail too, instead of returning silently wrong lists.
+    assert!(block.index().label_names().is_err());
+    assert!(block.index().postings("job", "fixture").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -18,6 +18,21 @@ use tsdb_reader::chunkenc::{
 use tsdb_reader::{BlockReader, ReaderOptions, SampleValue, TimeRange};
 
 #[derive(serde::Deserialize, Debug)]
+struct RefIndex {
+    names: Vec<String>,
+    values: std::collections::HashMap<String, Vec<String>>,
+    postings: Vec<RefPostings>,
+    all_postings: Vec<u64>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct RefPostings {
+    name: String,
+    value: String,
+    refs: Vec<u64>,
+}
+
+#[derive(serde::Deserialize, Debug)]
 struct RefBlock {
     ulid: String,
     min_time: i64,
@@ -27,6 +42,7 @@ struct RefBlock {
     num_float_samples: u64,
     num_histogram_samples: u64,
     series: Vec<RefSeries>,
+    index: RefIndex,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -482,4 +498,55 @@ fn deleted_samples_are_exactly_the_tombstoned_ones() {
         .sum::<usize>() as u64;
     assert!(tombstoned > 0, "fixture must have deleted samples");
     assert_eq!(kept, all - tombstoned);
+}
+
+#[test]
+fn label_lookups_match_the_reference_postings() {
+    let refb = reference();
+    let block = block(&refb);
+    let index = block.index();
+
+    assert_eq!(index.label_names().unwrap(), refb.index.names);
+    for (name, want) in &refb.index.values {
+        assert_eq!(&index.label_values(name).unwrap(), want, "values of {name}");
+    }
+
+    for entry in &refb.index.postings {
+        let mut got = index.postings(&entry.name, &entry.value).unwrap();
+        let refs = got.collect_refs();
+        assert_eq!(
+            refs, entry.refs,
+            "postings for {}={}",
+            entry.name, entry.value
+        );
+        assert!(
+            refs.windows(2).all(|w| w[0] < w[1]),
+            "postings for {}={} must be strictly increasing",
+            entry.name,
+            entry.value
+        );
+    }
+
+    let mut all = index.all_postings().unwrap().collect_refs();
+    let mut want = refb.index.all_postings.clone();
+    assert_eq!(all.len(), want.len(), "all-postings length");
+    all.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(all, want);
+
+    // Every reference the label space hands out must resolve to the series the
+    // reference dump lists under the same id.
+    for entry in &refb.index.postings {
+        let p = index.postings(&entry.name, &entry.value).unwrap();
+        for reference in p {
+            let series = index.series_by_ref(reference).unwrap();
+            assert_eq!(
+                series.label(&entry.name).map(|v| v.to_string()),
+                Some(entry.value.clone()),
+                "series {reference} must carry {}={}",
+                entry.name,
+                entry.value
+            );
+        }
+    }
 }

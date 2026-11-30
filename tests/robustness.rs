@@ -91,6 +91,23 @@ fn index_parser_survives_mutations() {
                     break;
                 }
             }
+            // The label space must be equally panic-free: every lookup returns
+            // either a result or an error, never a panic.
+            let _ = index.validate_postings();
+            if let Ok(names) = index.label_names() {
+                for name in names.iter().take(2) {
+                    if let Ok(values) = index.label_values(name) {
+                        for value in values.iter().take(3) {
+                            if let Ok(mut p) = index.postings(name, value) {
+                                let _ = p.by_ref().take(8).count();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut all) = index.all_postings() {
+                let _ = all.by_ref().take(8).count();
+            }
         }
     };
     check_truncations("index", &bytes, run);

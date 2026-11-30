@@ -16,7 +16,7 @@ use std::fmt;
 
 use crate::block::BlockReader;
 use crate::chunks::validation::SegmentReport;
-use crate::index::IndexStats;
+use crate::index::{IndexStats, PostingsStats};
 use crate::meta::META_VERSION;
 
 /// How serious a [`Finding`] is.
@@ -77,6 +77,8 @@ pub struct ValidationReport {
     pub chunks: u64,
     /// Segment summary from walking the chunk files.
     pub segments: SegmentReport,
+    /// Postings section summary, when it could be read.
+    pub postings: Option<PostingsStats>,
     /// Everything that did not line up.
     pub findings: Vec<Finding>,
 }
@@ -149,6 +151,7 @@ impl BlockReader {
 
         self.check_meta(&mut report, &stats);
         self.check_series(&mut report);
+        self.check_postings(&mut report);
         self.check_tombstones(&mut report);
 
         // An empty index section is legal only for a block without series.
@@ -255,6 +258,20 @@ impl BlockReader {
                 "index references segments up to {max_segment} but the block has {}",
                 self.chunk_reader().segment_count()
             )));
+        }
+    }
+
+    /// Postings checks: the offset table and every list must decode.
+    ///
+    /// A block whose label space is broken is still readable sequentially, so a
+    /// failure here is reported as a finding instead of aborting the whole
+    /// validation.
+    fn check_postings(&self, report: &mut ValidationReport) {
+        match self.index().validate_postings() {
+            Ok(stats) => report.postings = Some(stats),
+            Err(e) => report
+                .findings
+                .push(Finding::error(format!("postings section: {e}"))),
         }
     }
 

@@ -25,6 +25,7 @@ bytes Prometheus wrote.
 | Index format | v1, v2, v3 (Prometheus 2.x–3.x) |
 | Chunk encodings | XOR, XOR2, histogram, float histogram, and their `ST` variants |
 | Histograms | integer histograms with exact `u64`/`i64` counts, float histograms, custom buckets, counter-reset hints, stale markers |
+| Label lookups | label names/values, postings lists, sorted unions, the all-series key |
 | Tombstones | v1, closed intervals, merged on load, applied by the sample iterator |
 | Validation | TOC/section bounds, series framing invariants, segment numbering, metadata cross-checks |
 | Layout | Prometheus data directory or a single block directory |
@@ -32,8 +33,10 @@ bytes Prometheus wrote.
 ## What it does **not** support
 
 - `chunks_head/` and the WAL — only persisted blocks.
-- The postings / label-index sections, so there is no matcher API; series are
-  visited sequentially in lexicographic label order.
+- A matcher/query engine: label lookups and postings lists are provided, but
+  you combine them yourself (intersections, regexes and `offset` are caller
+  code). Sequential export does not need them either — series are visited in
+  lexicographic label order without touching the label index.
 - Writing blocks.
 - `no_std` or `wasm32-unknown-unknown`: the crate maps files with `memmap2` and
   relies on `std::fs`.
@@ -43,7 +46,7 @@ bytes Prometheus wrote.
 | Module | Responsibility | Not responsible for |
 |--------|----------------|---------------------|
 | `meta` | `meta.json` parsing and block discovery | query execution |
-| `index` | TOC, symbols, series records, exact counts | chunk decoding |
+| `index` | TOC, symbols, series records, postings and label lookups, exact counts | chunk decoding |
 | `chunks` | segment files, record framing, CRC32C | sample decoding |
 | `chunkenc` | XOR/XOR2/histogram decoders, decode limits | block deletion semantics |
 | `tombstones` | deletion intervals and lookups | sample iteration |
@@ -133,6 +136,54 @@ while let Some(sample) = iter.next_sample()? {
 A complete, working POC implementation can be found at
 <https://github.com/zhuyanxi/migrate-tsdb>.
 
+## Label lookups
+
+Postings are served from a sampled view of the offset table: the table is
+parsed on first use, keeping entry 0 and every 32nd entry of each label name
+plus the last one, and a lookup walks forward from the preceding sample. That
+keeps memory proportional to `distinct_values / 32` instead of one string per
+label value, while lookups stay a short scan.
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "meta")]
+# {
+use tsdb_reader::{BlockReader, ReaderOptions};
+
+let block = BlockReader::open(
+    "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
+    ReaderOptions::default(),
+)?;
+let index = block.index();
+
+for name in index.label_names()? {
+    let values = index.label_values(&name)?;
+    println!("{name}: {} values", values.len());
+}
+
+// One label pair: ascending series references.
+let mut postings = index.postings("job", "api")?;
+while let Some(reference) = postings.next() {
+    let series = index.series_by_ref(reference)?;
+    println!("{reference}: {}", series.metric_name().unwrap_or(""));
+}
+
+// Union, as a `label=~"a|b"` matcher would build it; sorted and deduplicated.
+let mut union = index.postings_multi("job", &["api", "worker"])?;
+let count = union.by_ref().count();
+
+// Every series in the block (the empty key).
+let all = index.all_postings()?.count();
+# let _ = (count, all);
+# }
+# Ok(())
+# }
+```
+
+`IndexReader::validate_postings` walks the table and every list, checking
+framing, CRCs and strictly increasing references; `BlockReader::validate`
+runs it as part of its report.
+
 ## Bounded decoding
 
 Every count a chunk declares (samples, spans, buckets, custom bounds) comes
@@ -168,9 +219,10 @@ report.into_result()?; // fail on any finding, warnings included
 ```
 
 It checks TOC section bounds and ordering, the series framing invariants
-(alignment, payload bounds, monotonic chunk times and references), segment
-numbering and record tiling, `meta.json` stats against an index scan, every
-chunk reference against its segment, and tombstone references/intervals.
+(alignment, payload bounds, monotonic chunk times and references), the postings
+table and every postings list, segment numbering and record tiling, `meta.json`
+stats against an index scan, every chunk reference against its segment, and
+tombstone references/intervals.
 
 Note that `meta.json`'s `version` is the **meta** format version (Prometheus
 always writes 1); the index format version lives in the index header and is

@@ -1,9 +1,11 @@
 //! Prometheus TSDB index reader (format v1/v2/v3).
 //!
-//! Only the symbols and series sections are used: a full export does not need
-//! the postings engine, so we deliberately avoid building any label index in
-//! memory. Series are visited sequentially in lexicographic label order, which
-//! is also the physical order of their chunks in the segment files.
+//! Two access patterns share this reader. A sequential export walks the series
+//! section in lexicographic label order, which is also the physical order of
+//! their chunks in the segment files; [`IndexReader::series`] does that without
+//! touching any label index. A lookup-driven consumer asks for one label pair
+//! instead; [`IndexReader::postings`] serves that from a sampled view of the
+//! postings offset table, so no full label index is ever held in memory.
 //!
 //! Module layout:
 //!
@@ -12,14 +14,17 @@
 //! | `toc` | table of contents: section offsets, bounds and ordering |
 //! | `symbols` | symbol table (v1 inline refs, v2/v3 offset groups) |
 //! | `series` | series records, chunk metadata, sequential iterator |
+//! | `postings` | postings lists, label names/values, sorted unions |
 //! | `validation` | section boundary and layout checks |
 
+pub mod postings;
 mod series;
 mod symbols;
 mod toc;
 
 pub mod validation;
 
+pub use postings::{Postings, PostingsStats};
 pub use series::{ChunkMeta, IndexStats, SeriesIter, SeriesRef};
 pub(crate) use symbols::Symbols;
 pub use toc::Toc;
@@ -37,12 +42,12 @@ const HEADER_LEN: usize = 5;
 /// Series records are padded to 16 bytes so a 32-bit reference can address them.
 pub(crate) const SERIES_ALIGN: usize = 16;
 
-/// Sequential reader for the index of one block.
+/// Reader for the index of one block.
 ///
-/// Only the symbol table and the series section are parsed: a full export does
-/// not need postings, so no label index is built in memory. `IndexReader` is
-/// `Send` but not `Sync` because the symbol cache is a `RefCell`; see the crate
-/// level threading notes.
+/// The symbol table and the series section are parsed eagerly; the postings
+/// offset table is parsed on first lookup and kept in its sampled form. No full
+/// label index is ever built. `IndexReader` is `Send` but not `Sync` because
+/// both caches are `RefCell`s; see the crate level threading notes.
 pub struct IndexReader {
     pub(crate) mmap: Segment,
     pub(crate) version: u8,
@@ -51,6 +56,8 @@ pub struct IndexReader {
     /// End of the series section: the first byte that is not a series record.
     pub(crate) series_end: usize,
     verify_crc: bool,
+    /// Sampled postings offset table, built on first use.
+    pub(super) postings_table: std::cell::RefCell<Option<std::sync::Arc<postings::PostingsTable>>>,
 }
 
 impl std::fmt::Debug for IndexReader {
@@ -132,6 +139,7 @@ impl IndexReader {
             symbols,
             series_end,
             verify_crc,
+            postings_table: std::cell::RefCell::new(None),
         })
     }
 
