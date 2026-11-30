@@ -277,7 +277,42 @@ fn read_string(buf: &[u8], p: &mut usize, end: usize) -> Result<String> {
     Ok(s)
 }
 
-/// One postings list, borrowed from the index file.
+/// A sorted, lazily decoded sequence of series references.
+///
+/// Implementations never materialise the whole list, so a label pair with
+/// millions of series costs one 4-byte read per step. References are yielded in
+/// ascending order; `seek` skips forward in logarithmic time where the concrete
+/// type can binary search.
+///
+/// The trait is object safe: `Box<dyn Postings>` is the currency of
+/// [`crate::index::postings_ops`], which is how matcher plans are combined.
+pub trait Postings {
+    /// Returns the next reference, or `None` at the end.
+    fn next(&mut self) -> Result<Option<u64>>;
+
+    /// Advances to the first reference `>= target` and returns it.
+    ///
+    /// Every reference smaller than `target` is consumed. Returns `None` when
+    /// the list is exhausted.
+    fn seek(&mut self, target: u64) -> Result<Option<u64>>;
+
+    /// Drains the remaining references into a vector.
+    ///
+    /// Only for callers that genuinely need the whole set (small lists, tests,
+    /// checkpoints); it allocates proportional to the list length.
+    fn collect_refs(&mut self) -> Result<Vec<u64>>
+    where
+        Self: Sized,
+    {
+        let mut out = Vec::new();
+        while let Some(reference) = self.next()? {
+            out.push(reference);
+        }
+        Ok(out)
+    }
+}
+
+/// Cursor over one postings list, borrowed from the index file.
 #[derive(Debug, Clone)]
 struct List<'a> {
     refs: &'a [u8],
@@ -286,124 +321,157 @@ struct List<'a> {
     remaining: u32,
 }
 
-impl<'a> List<'a> {
-    fn next(&mut self) -> Option<u64> {
+impl List<'_> {
+    /// Reference at index `i` of the *remaining* window.
+    fn at(&self, i: usize) -> u64 {
+        let b = &self.refs[self.pos + i * 4..self.pos + i * 4 + 4];
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64
+    }
+
+    fn next_value(&mut self) -> Option<u64> {
         if self.remaining == 0 {
             return None;
         }
-        let b = &self.refs[self.pos..self.pos + 4];
+        let v = self.at(0);
         self.pos += 4;
         self.remaining -= 1;
-        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Inner<'a> {
-    Single(List<'a>),
-    /// Union of several lists, kept sorted and deduplicated.
-    Merged {
-        lists: Vec<List<'a>>,
-        heads: Vec<Option<u64>>,
-    },
-}
-
-/// Iterator over a postings list (or the union of several).
-///
-/// Yields series references in ascending order. For index v2/v3 a reference is
-/// `offset / 16` and can be passed to [`crate::IndexReader::series`] only as a
-/// byte offset after multiplying; use [`crate::IndexReader::series_by_ref`] to
-/// resolve one, or pair it with [`SeriesRef::id`](crate::SeriesRef::id) from a
-/// full scan.
-#[derive(Debug, Clone)]
-pub struct Postings<'a> {
-    inner: Inner<'a>,
-    emitted: u64,
-}
-
-impl<'a> Postings<'a> {
-    fn single(list: List<'a>) -> Self {
-        Self {
-            inner: Inner::Single(list),
-            emitted: 0,
-        }
+        Some(v)
     }
 
-    fn merged(lists: Vec<List<'a>>) -> Self {
-        let heads = lists.iter().map(|_| None).collect::<Vec<Option<u64>>>();
-        let mut merged = Self {
-            inner: Inner::Merged { lists, heads },
-            emitted: 0,
-        };
-        if let Inner::Merged { lists, heads } = &mut merged.inner {
-            for (i, list) in lists.iter_mut().enumerate() {
-                heads[i] = list.next();
+    /// Binary search over the remaining window; the writer stores references
+    /// ascending, and `validate_postings` enforces it.
+    fn seek_value(&mut self, target: u64) -> Option<u64> {
+        let mut lo = 0usize;
+        let mut hi = self.remaining as usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.at(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        merged
+        self.pos += lo * 4;
+        self.remaining -= lo as u32;
+        self.next_value()
     }
 
-    /// Number of references not yet emitted (an upper bound for unions).
-    pub fn len(&self) -> u64 {
-        match &self.inner {
-            Inner::Single(list) => list.remaining as u64,
-            Inner::Merged { lists, .. } => lists.iter().map(|l| l.remaining as u64).sum(),
+    fn len(&self) -> u64 {
+        self.remaining as u64
+    }
+}
+
+/// A single postings list.
+#[derive(Debug, Clone)]
+pub struct PostingsList<'a> {
+    list: List<'a>,
+}
+
+impl<'a> PostingsList<'a> {
+    fn new(list: List<'a>) -> Self {
+        Self { list }
+    }
+
+    /// A list with no references.
+    pub fn empty() -> Self {
+        Self {
+            list: List {
+                refs: &[],
+                pos: 0,
+                remaining: 0,
+            },
         }
+    }
+
+    /// Number of references left, exactly.
+    pub fn len(&self) -> u64 {
+        self.list.len()
     }
 
     /// True when no reference is left.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Empty list.
-    pub fn empty() -> Self {
-        Self::single(List {
-            refs: &[],
-            pos: 0,
-            remaining: 0,
-        })
-    }
-
-    /// Collects the remaining references into a vector.
-    pub fn collect_refs(&mut self) -> Vec<u64> {
-        let mut out = Vec::with_capacity(self.len() as usize);
-        out.extend(self.by_ref());
-        out
+        self.list.len() == 0
     }
 }
 
-impl Iterator for Postings<'_> {
-    type Item = u64;
+impl Postings for PostingsList<'_> {
+    fn next(&mut self) -> Result<Option<u64>> {
+        Ok(self.list.next_value())
+    }
 
-    fn next(&mut self) -> Option<u64> {
-        let next = match &mut self.inner {
-            Inner::Single(list) => list.next(),
-            Inner::Merged { lists, heads } => {
-                // Smallest head, then advance every list that holds it so the
-                // union stays deduplicated.
-                let mut best: Option<(usize, u64)> = None;
-                for (i, head) in heads.iter().enumerate() {
-                    if let Some(v) = *head {
-                        if best.map(|(_, bv)| v < bv).unwrap_or(true) {
-                            best = Some((i, v));
-                        }
-                    }
-                }
-                let (idx, value) = best?;
-                heads[idx] = lists[idx].next();
-                for (i, head) in heads.iter_mut().enumerate() {
-                    if *head == Some(value) {
-                        *head = lists[i].next();
-                    }
-                }
-                Some(value)
+    fn seek(&mut self, target: u64) -> Result<Option<u64>> {
+        Ok(self.list.seek_value(target))
+    }
+}
+
+/// The union of several postings lists, sorted and deduplicated.
+#[derive(Debug, Clone)]
+pub struct MergedPostings<'a> {
+    lists: Vec<List<'a>>,
+    heads: Vec<Option<u64>>,
+}
+
+impl<'a> MergedPostings<'a> {
+    fn new(lists: Vec<List<'a>>) -> Self {
+        let heads = lists.iter().map(|_| None).collect::<Vec<Option<u64>>>();
+        let mut merged = Self { lists, heads };
+        merged.prime();
+        merged
+    }
+
+    fn prime(&mut self) {
+        for (i, list) in self.lists.iter_mut().enumerate() {
+            if self.heads[i].is_none() {
+                self.heads[i] = list.next_value();
             }
-        };
-        if next.is_some() {
-            self.emitted += 1;
         }
-        next
+    }
+
+    /// Upper bound on the references left; duplicates across lists are merged
+    /// away, so the real count can be smaller.
+    pub fn len(&self) -> u64 {
+        self.lists.iter().map(|l| l.len()).sum()
+    }
+
+    /// True when no list has anything left.
+    pub fn is_empty(&self) -> bool {
+        self.heads.iter().all(|h| h.is_none())
+    }
+
+    fn advance(&mut self) -> Option<u64> {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, head) in self.heads.iter().enumerate() {
+            if let Some(v) = *head {
+                if best.map(|(_, bv)| v < bv).unwrap_or(true) {
+                    best = Some((i, v));
+                }
+            }
+        }
+        let (idx, value) = best?;
+        self.heads[idx] = self.lists[idx].next_value();
+        // Advance every other list that held the same reference so the union
+        // stays deduplicated.
+        for (i, head) in self.heads.iter_mut().enumerate() {
+            if *head == Some(value) {
+                *head = self.lists[i].next_value();
+            }
+        }
+        Some(value)
+    }
+}
+
+impl Postings for MergedPostings<'_> {
+    fn next(&mut self) -> Result<Option<u64>> {
+        Ok(self.advance())
+    }
+
+    fn seek(&mut self, target: u64) -> Result<Option<u64>> {
+        for (i, list) in self.lists.iter_mut().enumerate() {
+            if self.heads[i].is_some_and(|head| head < target) {
+                self.heads[i] = list.seek_value(target);
+            }
+        }
+        Ok(self.advance())
     }
 }
 
@@ -485,11 +553,11 @@ impl IndexReader {
     ///
     /// An unknown pair yields an empty list, matching Prometheus. The list is
     /// decoded lazily: only the frame is read up front.
-    pub fn postings(&self, name: &str, value: &str) -> Result<Postings<'_>> {
+    pub fn postings(&self, name: &str, value: &str) -> Result<PostingsList<'_>> {
         let table = self.postings_table()?;
         match table.offset_for(&self.mmap, name, value)? {
-            Some(offset) => Ok(Postings::single(self.read_list(offset)?)),
-            None => Ok(Postings::empty()),
+            Some(offset) => Ok(PostingsList::new(self.read_list(offset)?)),
+            None => Ok(PostingsList::empty()),
         }
     }
 
@@ -497,9 +565,9 @@ impl IndexReader {
     ///
     /// Values do not need to be sorted; duplicates and unknown values are
     /// ignored. This is the shape a `label=~"a|b"` matcher needs.
-    pub fn postings_multi(&self, name: &str, values: &[&str]) -> Result<Postings<'_>> {
+    pub fn postings_multi(&self, name: &str, values: &[&str]) -> Result<MergedPostings<'_>> {
         if values.is_empty() {
-            return Ok(Postings::empty());
+            return Ok(MergedPostings::new(Vec::new()));
         }
         let table = self.postings_table()?;
         let mut found = Vec::new();
@@ -514,14 +582,14 @@ impl IndexReader {
         for offset in found {
             lists.push(self.read_list(offset)?);
         }
-        Ok(Postings::merged(lists))
+        Ok(MergedPostings::new(lists))
     }
 
     /// Postings list of every series in the block.
     ///
     /// This is the empty-key entry, which is also what Prometheus uses for
     /// "match everything".
-    pub fn all_postings(&self) -> Result<Postings<'_>> {
+    pub fn all_postings(&self) -> Result<PostingsList<'_>> {
         self.postings("", "")
     }
 
@@ -639,7 +707,7 @@ impl IndexReader {
 
             let mut prev: Option<u64> = None;
             let mut list = list;
-            while let Some(reference) = list.next() {
+            while let Some(reference) = list.next_value() {
                 if let Some(prev) = prev {
                     if reference <= prev {
                         return Err(Error::format(format!(
@@ -830,8 +898,88 @@ mod tests {
             pos: 0,
             remaining: 3,
         };
-        let merged: Vec<u64> = Postings::merged(vec![a, b]).collect();
+        let merged = MergedPostings::new(vec![a, b]).collect_refs().unwrap();
         assert_eq!(merged, vec![1, 2, 3, 7, 9]);
+    }
+
+    /// Builds a `PostingsList` over big-endian references.
+    fn list_of(refs: &[u32]) -> PostingsList<'static> {
+        let leaked: &'static [u8] = Box::leak(
+            refs.iter()
+                .flat_map(|r| r.to_be_bytes())
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        PostingsList::new(List {
+            refs: leaked,
+            pos: 0,
+            remaining: refs.len() as u32,
+        })
+    }
+
+    #[test]
+    fn seek_lands_on_the_first_reference_at_or_after_the_target() {
+        // Each case starts from a fresh list: a hit consumes the reference.
+        let mut exact = list_of(&[5, 9, 17, 40]);
+        assert_eq!(exact.seek(9).unwrap(), Some(9));
+
+        let mut between = list_of(&[5, 9, 17, 40]);
+        assert_eq!(between.seek(10).unwrap(), Some(17));
+
+        let mut before = list_of(&[5, 9, 17, 40]);
+        assert_eq!(before.seek(0).unwrap(), Some(5));
+
+        let mut past = list_of(&[5, 9, 17, 40]);
+        assert_eq!(past.seek(41).unwrap(), None);
+        assert_eq!(past.next().unwrap(), None);
+        assert_eq!(past.seek(1).unwrap(), None);
+    }
+
+    #[test]
+    fn seek_only_moves_forward() {
+        let mut p = list_of(&[5, 9, 17, 40]);
+        assert_eq!(p.next().unwrap(), Some(5));
+        // Seeking backwards returns the current position's next value, never a
+        // previously consumed one.
+        assert_eq!(p.seek(1).unwrap(), Some(9));
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn empty_lists_yield_nothing() {
+        let mut p = PostingsList::empty();
+        assert!(p.is_empty());
+        assert_eq!(p.next().unwrap(), None);
+        assert_eq!(p.seek(3).unwrap(), None);
+        assert_eq!(p.collect_refs().unwrap(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn merged_seek_advances_every_list() {
+        // a = [2, 10], b = [4, 10, 20]
+        let a = List {
+            refs: &[0, 0, 0, 2, 0, 0, 0, 10],
+            pos: 0,
+            remaining: 2,
+        };
+        let b = List {
+            refs: &[0, 0, 0, 4, 0, 0, 0, 10, 0, 0, 0, 20],
+            pos: 0,
+            remaining: 3,
+        };
+        let mut merged = MergedPostings::new(vec![a, b]);
+        assert_eq!(merged.seek(5).unwrap(), Some(10));
+        // The duplicate 10 from both lists must be emitted once.
+        assert_eq!(merged.next().unwrap(), Some(20));
+        assert_eq!(merged.next().unwrap(), None);
+    }
+
+    #[test]
+    fn merged_empty_union_is_empty() {
+        let mut merged = MergedPostings::new(Vec::new());
+        assert!(merged.is_empty());
+        assert_eq!(merged.next().unwrap(), None);
+        assert_eq!(merged.seek(7).unwrap(), None);
     }
 
     #[test]
@@ -842,7 +990,7 @@ mod tests {
             pos: 0,
             remaining: 3,
         };
-        let got: Vec<u64> = Postings::single(l).collect();
+        let got = PostingsList::new(l).collect_refs().unwrap();
         assert_eq!(got, vec![5, 6, 9]);
     }
 }

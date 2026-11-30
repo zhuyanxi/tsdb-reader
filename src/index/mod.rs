@@ -27,7 +27,7 @@ mod toc;
 pub mod validation;
 
 pub use label_index::LabelIndexReader;
-pub use postings::{Postings, PostingsStats};
+pub use postings::{MergedPostings, Postings, PostingsList, PostingsStats};
 pub use series::{ChunkMeta, IndexStats, SeriesIter, SeriesRef};
 pub(crate) use symbols::Symbols;
 pub use toc::Toc;

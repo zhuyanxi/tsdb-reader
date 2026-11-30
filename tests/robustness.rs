@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 use tsdb_reader::chunkenc::{self, FloatHistogramSample, IntHistogramSample, SampleSink};
-use tsdb_reader::{IndexReader, Tombstones};
+use tsdb_reader::{IndexReader, Postings, Tombstones};
 
 /// Offset of the record after the one at `offset`, from the segment bytes.
 fn next_record(segment: &[u8], offset: usize) -> Option<usize> {
@@ -99,14 +99,22 @@ fn index_parser_survives_mutations() {
                     if let Ok(values) = index.label_values(name) {
                         for value in values.iter().take(3) {
                             if let Ok(mut p) = index.postings(name, value) {
-                                let _ = p.by_ref().take(8).count();
+                                for _ in 0..8 {
+                                    if !matches!(p.next(), Ok(Some(_))) {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             if let Ok(mut all) = index.all_postings() {
-                let _ = all.by_ref().take(8).count();
+                for _ in 0..8 {
+                    if !matches!(all.next(), Ok(Some(_))) {
+                        break;
+                    }
+                }
             }
         }
     };

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use tsdb_reader::chunkenc::{
     self, CounterResetHint, FloatHistogramSample, IntHistogramSample, SampleSink, Span,
 };
-use tsdb_reader::{BlockReader, ReaderOptions, SampleValue, TimeRange};
+use tsdb_reader::{BlockReader, Postings, ReaderOptions, SampleValue, TimeRange};
 
 #[derive(serde::Deserialize, Debug)]
 struct RefIndex {
@@ -512,8 +512,11 @@ fn label_lookups_match_the_reference_postings() {
     }
 
     for entry in &refb.index.postings {
-        let mut got = index.postings(&entry.name, &entry.value).unwrap();
-        let refs = got.collect_refs();
+        let refs = index
+            .postings(&entry.name, &entry.value)
+            .unwrap()
+            .collect_refs()
+            .unwrap();
         assert_eq!(
             refs, entry.refs,
             "postings for {}={}",
@@ -527,7 +530,7 @@ fn label_lookups_match_the_reference_postings() {
         );
     }
 
-    let mut all = index.all_postings().unwrap().collect_refs();
+    let mut all = index.all_postings().unwrap().collect_refs().unwrap();
     let mut want = refb.index.all_postings.clone();
     assert_eq!(all.len(), want.len(), "all-postings length");
     all.sort_unstable();
@@ -537,8 +540,8 @@ fn label_lookups_match_the_reference_postings() {
     // Every reference the label space hands out must resolve to the series the
     // reference dump lists under the same id.
     for entry in &refb.index.postings {
-        let p = index.postings(&entry.name, &entry.value).unwrap();
-        for reference in p {
+        let mut p = index.postings(&entry.name, &entry.value).unwrap();
+        while let Some(reference) = p.next().unwrap() {
             let series = index.series_by_ref(reference).unwrap();
             assert_eq!(
                 series.label(&entry.name).map(|v| v.to_string()),

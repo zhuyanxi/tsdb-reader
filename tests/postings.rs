@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use tsdb_reader::chunkenc::{self, FloatHistogramSample, IntHistogramSample, SampleSink};
-use tsdb_reader::{BlockReader, ReaderOptions};
+use tsdb_reader::{BlockReader, Postings, ReaderOptions};
 
 const ULID: &str = "01M70C8VV61N5H5VWXB17HQQ1R";
 
@@ -85,10 +85,12 @@ fn every_postings_list_matches_the_series_that_carry_the_pair() {
             want.len() as u64,
             "postings length for {name}={value}"
         );
-        let refs = {
-            let mut p = block.index().postings(name, value).unwrap();
-            p.collect_refs()
-        };
+        let refs = block
+            .index()
+            .postings(name, value)
+            .unwrap()
+            .collect_refs()
+            .unwrap();
         assert_eq!(&refs, want, "postings for {name}={value}");
         assert!(
             refs.windows(2).all(|w| w[0] < w[1]),
@@ -108,7 +110,12 @@ fn every_postings_list_matches_the_series_that_carry_the_pair() {
 #[test]
 fn all_postings_covers_every_series() {
     let block = block();
-    let mut all: Vec<u64> = block.index().all_postings().unwrap().collect();
+    let mut all: Vec<u64> = block
+        .index()
+        .all_postings()
+        .unwrap()
+        .collect_refs()
+        .unwrap();
     let mut expected: Vec<u64> = series_with_ids(&block).iter().map(|(id, _)| *id).collect();
     assert_eq!(all.len(), expected.len());
     all.sort_unstable();
@@ -123,13 +130,22 @@ fn unions_are_sorted_and_deduplicated() {
         .index()
         .postings_multi("instance", &["host-00", "host-00", "host-01", "missing"])
         .unwrap()
-        .collect_refs();
-    let mut want: Vec<u64> = block
+        .collect_refs()
+        .unwrap();
+    let mut want = block
         .index()
         .postings("instance", "host-00")
         .unwrap()
-        .chain(block.index().postings("instance", "host-01").unwrap())
-        .collect();
+        .collect_refs()
+        .unwrap();
+    want.extend(
+        block
+            .index()
+            .postings("instance", "host-01")
+            .unwrap()
+            .collect_refs()
+            .unwrap(),
+    );
     want.sort_unstable();
     want.dedup();
     assert!(!want.is_empty());
@@ -174,8 +190,8 @@ fn postings_can_drive_a_chunk_read() {
     let name = "__name__";
     let value = "fixture_metric_00";
     let mut refs = block.index().postings(name, value).unwrap();
-    let id = refs.next().expect("the fixture has this series");
-    assert!(refs.next().is_none(), "one series per metric name");
+    let id = refs.next().unwrap().expect("the fixture has this series");
+    assert!(refs.next().unwrap().is_none(), "one series per metric name");
 
     let via_postings = block.index().series_by_ref(id).unwrap();
     let via_scan = block

@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tsdb_reader::IndexReader;
+use tsdb_reader::{IndexReader, Postings};
 
 fuzz_target!(|data: &[u8]| {
     // CRC verification is exercised by the crc-enabled build; parse errors must
@@ -18,12 +18,20 @@ fuzz_target!(|data: &[u8]| {
     for name in reader.label_names().unwrap_or_default().iter().take(4) {
         for value in reader.label_values(name).unwrap_or_default().iter().take(4) {
             if let Ok(mut p) = reader.postings(name, value) {
-                let _ = p.by_ref().take(16).count();
+                for _ in 0..16 {
+                    if !matches!(p.next(), Ok(Some(_))) {
+                        break;
+                    }
+                }
             }
         }
     }
     if let Ok(mut all) = reader.all_postings() {
-        let _ = all.by_ref().take(16).count();
+        for _ in 0..16 {
+            if !matches!(all.next(), Ok(Some(_))) {
+                break;
+            }
+        }
     }
     let mut seen = 0usize;
     for series in reader.series(0) {

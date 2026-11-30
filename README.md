@@ -155,7 +155,7 @@ label value, while lookups stay a short scan.
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(feature = "meta")]
 # {
-use tsdb_reader::{BlockReader, ReaderOptions};
+use tsdb_reader::{BlockReader, Postings, ReaderOptions};
 
 let block = BlockReader::open(
     "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
@@ -170,17 +170,17 @@ for name in index.label_names()? {
 
 // One label pair: ascending series references.
 let mut postings = index.postings("job", "api")?;
-while let Some(reference) = postings.next() {
+while let Some(reference) = postings.next()? {
     let series = index.series_by_ref(reference)?;
     println!("{reference}: {}", series.metric_name().unwrap_or(""));
 }
 
 // Union, as a `label=~"a|b"` matcher would build it; sorted and deduplicated.
 let mut union = index.postings_multi("job", &["api", "worker"])?;
-let count = union.by_ref().count();
+let count = union.collect_refs()?.len();
 
 // Every series in the block (the empty key).
-let all = index.all_postings()?.count();
+let all = index.all_postings()?.collect_refs()?.len();
 # let _ = (count, all);
 # }
 # Ok(())
@@ -209,7 +209,7 @@ cross-checks them and returns a report with warning/error findings:
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(feature = "meta")]
 # {
-use tsdb_reader::{BlockReader, ReaderOptions};
+use tsdb_reader::{BlockReader, Postings, ReaderOptions};
 
 let block = BlockReader::open(
     "/data/01ARZ3NDEKTSV4RRFFQ69G5FAV".as_ref(),
