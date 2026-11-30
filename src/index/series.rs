@@ -94,6 +94,9 @@ pub struct SeriesIter<'a> {
     pub(crate) index: &'a super::IndexReader,
     pub(crate) pos: usize,
     pub(crate) done: bool,
+    /// Resolved symbols for this cursor; see the threading notes on
+    /// [`super::IndexReader`].
+    pub(crate) cache: super::symbols::SymbolCache,
 }
 
 impl SeriesIter<'_> {
@@ -124,7 +127,7 @@ impl Iterator for SeriesIter<'_> {
             self.done = true;
             return None;
         }
-        match self.index.parse_series(self.pos) {
+        match self.index.parse_series(self.pos, &mut self.cache) {
             Ok((series, next)) => {
                 self.pos = next;
                 Some(Ok(series))

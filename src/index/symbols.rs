@@ -1,6 +1,5 @@
 //! Symbol table (format v1 inline references, v2/v3 32-symbol offset groups).
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -10,18 +9,51 @@ use super::toc::be32;
 
 /// How many symbols share one offset entry on v2/v3.
 pub(crate) const SYMBOL_FACTOR: usize = 32;
-/// `log2` of the direct-mapped cache size.
-const SYMBOL_CACHE_BITS: usize = 14;
+/// `log2` of the default per-iterator cache size (4096 slots, roughly 100 KiB).
+const SYMBOL_CACHE_BITS: usize = 12;
 
-/// Direct-mapped cache slot: symbol reference plus its resolved string.
-type SymbolCache = Vec<Option<(u32, Arc<str>)>>;
+/// Direct-mapped cache of resolved symbols, owned by one iterator.
+///
+/// The cache deliberately lives next to the cursor instead of inside
+/// [`super::IndexReader`]: a shared cache would need a lock (or a `RefCell`,
+/// which would make the reader `!Sync`), and every symbol lookup of every
+/// thread would contend on it. One cache per iterator keeps lookups lock-free
+/// while still avoiding a second allocation for a repeated label value.
+pub(crate) struct SymbolCache {
+    slots: Vec<Option<(u32, Arc<str>)>>,
+}
+
+impl SymbolCache {
+    /// Cache sized for a sequential scan (default 4096 slots).
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: vec![None; 1 << SYMBOL_CACHE_BITS],
+        }
+    }
+
+    /// Tiny cache for one-off lookups (resolving a single series reference).
+    pub(crate) fn small() -> Self {
+        Self {
+            slots: vec![None; 16],
+        }
+    }
+
+    fn slot(&self, reference: u32) -> usize {
+        ((reference as usize).wrapping_mul(0x9E37_79B1) >> (32 - self.bits()))
+            & (self.slots.len() - 1)
+    }
+
+    fn bits(&self) -> u32 {
+        (self.slots.len().trailing_zeros()).min(16)
+    }
+}
 
 /// The symbol table of one index file.
 ///
 /// v2/v3 store only every 32nd symbol offset; the others are reached by
-/// walking varint-prefixed strings, exactly like Prometheus does. Resolved
-/// strings are memoised in a small direct-mapped cache so a repeated label
-/// value does not allocate twice.
+/// walking varint-prefixed strings, exactly like Prometheus does. The table
+/// itself is immutable and shared, so `IndexReader` is `Sync`; resolved strings
+/// are memoised in a [`SymbolCache`] owned by the caller.
 pub(crate) struct Symbols {
     /// Absolute file offset of the first symbol entry.
     base: usize,
@@ -31,7 +63,6 @@ pub(crate) struct Symbols {
     /// Absolute offsets of every 32nd symbol (same scheme as Prometheus).
     offsets: Vec<usize>,
     version: u8,
-    cache: RefCell<SymbolCache>,
 }
 
 impl Symbols {
@@ -43,7 +74,6 @@ impl Symbols {
             count: 0,
             offsets: Vec::new(),
             version: 1,
-            cache: RefCell::new(vec![None; 1 << SYMBOL_CACHE_BITS]),
         }
     }
 
@@ -99,7 +129,6 @@ impl Symbols {
             count,
             offsets,
             version,
-            cache: RefCell::new(vec![None; 1 << SYMBOL_CACHE_BITS]),
         })
     }
 
@@ -108,11 +137,10 @@ impl Symbols {
         self.count
     }
 
-    /// Resolves a symbol reference to its string.
-    pub(crate) fn lookup(&self, buf: &[u8], r: u32) -> Result<Arc<str>> {
-        let slot = ((r as usize).wrapping_mul(0x9E37_79B1) >> (32 - SYMBOL_CACHE_BITS))
-            & ((1 << SYMBOL_CACHE_BITS) - 1);
-        if let Some((cached_ref, s)) = &self.cache.borrow()[slot] {
+    /// Resolves a symbol reference to its string, memoising it in `cache`.
+    pub(crate) fn lookup(&self, buf: &[u8], r: u32, cache: &mut SymbolCache) -> Result<Arc<str>> {
+        let slot = cache.slot(r);
+        if let Some((cached_ref, s)) = &cache.slots[slot] {
             if *cached_ref == r {
                 return Ok(s.clone());
             }
@@ -152,7 +180,7 @@ impl Symbols {
         let s: Arc<str> = std::str::from_utf8(&buf[pos..end])
             .map_err(|e| Error::format(format!("invalid utf-8 symbol: {e}")))?
             .into();
-        self.cache.borrow_mut()[slot] = Some((r, s.clone()));
+        cache.slots[slot] = Some((r, s.clone()));
         Ok(s)
     }
 }
@@ -189,10 +217,13 @@ mod tests {
         let buf = table(&refs);
         let syms = Symbols::new(&buf, 5, 2, true).unwrap();
         assert_eq!(syms.count(), 40);
+        let mut cache = SymbolCache::new();
         for (i, want) in refs.iter().enumerate() {
-            assert_eq!(&*syms.lookup(&buf, i as u32).unwrap(), *want);
+            assert_eq!(&*syms.lookup(&buf, i as u32, &mut cache).unwrap(), *want);
         }
+        // A second lookup hits the cache and returns the same string.
+        assert_eq!(&*syms.lookup(&buf, 3, &mut cache).unwrap(), "sym003");
         // Out-of-range references are reported, not panicked.
-        assert!(syms.lookup(&buf, 40).is_err());
+        assert!(syms.lookup(&buf, 40, &mut cache).is_err());
     }
 }

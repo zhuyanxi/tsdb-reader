@@ -582,8 +582,8 @@ impl IndexReader {
 
     /// Builds the sampled offset table, or returns the cached one.
     fn postings_table(&self) -> Result<Arc<PostingsTable>> {
-        if let Some(table) = self.postings_table.borrow().clone() {
-            return Ok(table);
+        if let Some(table) = self.postings_table.get() {
+            return Ok(table.clone());
         }
         let toc = self.toc();
         let table_off = if toc.postings_table != 0 {
@@ -601,8 +601,9 @@ impl IndexReader {
             body_end,
             self.verify_crc(),
         )?);
-        *self.postings_table.borrow_mut() = Some(table.clone());
-        Ok(table)
+        // Another thread may have won the race; both tables describe the same
+        // bytes, so use whichever landed in the cell.
+        Ok(self.postings_table.get_or_init(|| table).clone())
     }
 
     /// Label names in the block, sorted, excluding the all-series key.
@@ -679,7 +680,8 @@ impl IndexReader {
         };
         let start = usize::try_from(offset)
             .map_err(|_| Error::format("series reference does not fit in usize"))?;
-        let (series, _) = self.parse_series(start)?;
+        let mut cache = super::symbols::SymbolCache::small();
+        let (series, _) = self.parse_series(start, &mut cache)?;
         Ok(series)
     }
 

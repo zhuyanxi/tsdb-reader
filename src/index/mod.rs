@@ -57,8 +57,12 @@ pub(crate) const SERIES_ALIGN: usize = 16;
 ///
 /// The symbol table and the series section are parsed eagerly; the postings
 /// offset table is parsed on first lookup and kept in its sampled form. No full
-/// label index is ever built. `IndexReader` is `Send` but not `Sync` because
-/// both caches are `RefCell`s; see the crate level threading notes.
+/// label index is ever built.
+///
+/// `IndexReader` is `Send + Sync`. Mutable state lives elsewhere: each
+/// [`SeriesIter`] owns its symbol cache and cursor, and the postings table is
+/// initialised once through a `OnceLock`. Several threads can therefore query
+/// the same reader concurrently, each with its own iterators.
 pub struct IndexReader {
     pub(crate) mmap: Segment,
     pub(crate) version: u8,
@@ -68,7 +72,10 @@ pub struct IndexReader {
     pub(crate) series_end: usize,
     verify_crc: bool,
     /// Sampled postings offset table, built on first use.
-    pub(super) postings_table: std::cell::RefCell<Option<std::sync::Arc<postings::PostingsTable>>>,
+    ///
+    /// A `OnceLock` (not a `RefCell`) keeps `IndexReader` `Sync`: two threads
+    /// may race to build the table, and whichever wins is used by both.
+    pub(super) postings_table: std::sync::OnceLock<std::sync::Arc<postings::PostingsTable>>,
 }
 
 impl std::fmt::Debug for IndexReader {
@@ -150,7 +157,7 @@ impl IndexReader {
             symbols,
             series_end,
             verify_crc,
-            postings_table: std::cell::RefCell::new(None),
+            postings_table: std::sync::OnceLock::new(),
         })
     }
 
@@ -210,6 +217,7 @@ impl IndexReader {
             index: self,
             pos: start,
             done: false,
+            cache: symbols::SymbolCache::new(),
         }
     }
 
@@ -399,7 +407,11 @@ impl IndexReader {
     }
 
     /// Parses one series record at `pos`, returning it and the next offset.
-    pub(crate) fn parse_series(&self, pos: usize) -> Result<(SeriesRef, usize)> {
+    pub(crate) fn parse_series(
+        &self,
+        pos: usize,
+        cache: &mut symbols::SymbolCache,
+    ) -> Result<(SeriesRef, usize)> {
         let head = self.series_bounds(pos)?;
         if self.verify_crc {
             let want = be32(&self.mmap, head.payload_end)?;
@@ -425,8 +437,8 @@ impl IndexReader {
             let name = varint::uvarint32(&self.mmap, &mut p)?;
             let value = varint::uvarint32(&self.mmap, &mut p)?;
             labels.push((
-                self.symbols.lookup(&self.mmap, name)?,
-                self.symbols.lookup(&self.mmap, value)?,
+                self.symbols.lookup(&self.mmap, name, cache)?,
+                self.symbols.lookup(&self.mmap, value, cache)?,
             ));
         }
 
